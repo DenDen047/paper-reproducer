@@ -1,0 +1,2 @@
+# Gitignored files Orca copies into each new worktree
+.claude/settings.local.json

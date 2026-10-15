@@ -1,0 +1,5 @@
+# Orca: preparation for a new worktree (https://www.onorca.dev/docs/model/orca-yaml)
+worktree:
+  # Large gitignored assets are symlinked from the main checkout instead of copied.
+  sharedDirectories:
+    - manual-assets

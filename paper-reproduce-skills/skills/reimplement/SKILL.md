@@ -35,7 +35,7 @@ Docker 内の `/paper-reproduce-skills` をスキル・scripts・schemas・templ
 | 0 Init | (orchestration) | `reports/`, `attempts.tsv`, `_baseline_sha` | Pre-flight 5 項目通過 |
 | 1 解析 | `repo-analyzer` | `reports/analysis.json` | `check-jsonschema` で `schemas/analysis.schema.json` に validate |
 | 2 環境 | `pixi-env-builder` / `dep-converter` / `cuda-dependency-resolver` | `pixi.toml` / `pixi.lock` | `pixi install` 成功 + `torch.cuda.is_available()==True` |
-| 3 推論 | `experiment-loop` (Tier) | `reports/telemetry.json`, 推論出力 | デモ/推論コマンド成功 |
+| 3 推論 | `experiment-loop` (Tier) | `reports/telemetry.json`, 推論出力 (`benchmark_only` なら `tools/infer_one.py`) | デモ/推論コマンド成功 (`benchmark_only` なら数件の runner と `infer_one.py` の一致) |
 | 3.5 学習+claim 検証 (`REPRODUCE_LEVEL=full` のみ) | `experiment-loop` | `reports/training_metrics.json`, eval 出力, `reports/_claims.json` | `scripts/check_claims.py` 完了 (P0-C) |
 | 4 報告 | `usage-documenter` / `sample-embedder` / `templates/RENDERING.md` | `reports/report.{json,html}`, アーカイブ | `check-jsonschema` で `schemas/report.schema.json` に validate |
 
@@ -232,6 +232,7 @@ attempt loop 開始前に必ず実施し、**物理的成果物として `report
    ```
 3. 抽出が困難 (configs / README に明示なし、CLI default のみ) の場合は `defaults={}` で保存し、`notes` に「argparse default に委ねる」旨を記録。空の `_paper_default_args.json` を残すこと自体は許可される (= Step 3a 完了の証跡)
 4. **MUST NOT**: `_paper_default_args.json` を作らずに Step 3b に進む / 抽出値をエージェントが "smoke 用に縮小" して保存する (= 改ざん)
+5. 推論の入口の種類を `entrypoint_kind` として同じファイルに記録する。入力 1 件から出力を作るデモや推論スクリプトがあれば `"single_input"`、README の推論がベンチマークの実行 (データセットの全件に答えて採点する runner) しか無ければ `"benchmark_only"`。`benchmark_only` のときは Step 3c が必須になる
 
 #### Step 3b: paper-default attempt + experiment-loop
 
@@ -241,13 +242,28 @@ attempt loop 開始前に必ず実施し、**物理的成果物として `report
 
 | 結果 | 次の動作 |
 |---|---|
-| **success** | Phase 4 へ (`reproduction_mode=inference_only`) または Phase 3.5 へ (`train_*`) |
+| **success** | Phase 4 へ (`reproduction_mode=inference_only`) または Phase 3.5 へ (`train_*`)。`entrypoint_kind=benchmark_only` なら先に Step 3c |
 | **OOM (Tier 2-hardware)** | OOM ladder。各 ladder step の `intent` に「OOM で {param} を半減 (Step N)」のような **物理理由** を明記。`"to save time"` / `"for quick smoke"` / `"短時間で動作確認"` は禁止 (= Tier 0 違反) |
 | **コード修正で直る (Tier 1 / 2-config)** | 修正後、**再度 paper-default の全値で実行**。reduced-param で「とりあえず動かす」は **MUST NOT** |
 
 **reduced-param 試行** (= デフォルトより小さい値、`reduced_demo_modes` 含む) は **paper-default attempt が success になった後** の追加 attempt としてのみ許可。`attempts.tsv` に paper-default success の行 (= `intent` に `P0-E paper-default attempt` を含む success 行) が無いまま Phase 4 に進むのは **Tier 0 違反**。
 
 `experiment-loop` の `inference` 判定フロー (4-Tier) は Step 3b の中で発動する。詳細は `skills/experiment-loop/SKILL.md` 参照。
+
+- **`entrypoint_kind=benchmark_only` のとき**: P0-E reference attempt は、ベンチマークの runner を paper-default の全引数のまま、runner 自身の件数指定 (`--limit` など。無ければ数件だけを入れたデータフォルダ) で **数件 (目安 3〜5 件) に限って** 実行する。件数はモデルの引数ではないので reduced-param には当たらない。`intent` には「P0-E paper-default attempt (benchmark_only, N items)」と件数を書く。`REPRODUCE_LEVEL=inference` でベンチマークの全件を回すのは MUST NOT (数時間かかり、claim は評価しない)。
+
+### Step 3c: 一問一答の推論プログラム (`entrypoint_kind=benchmark_only` のときに MUST)
+
+推論の入口がベンチマークの runner しか無い手法は、そのままでは手持ちのデータで試せない。Step 3b の数件が success になったら、**入力 1 件を渡すと答えを 1 件返すプログラム**を作り、それで試す。
+
+1. リポジトリに `tools/infer_one.py` を作って commit する (アーカイブに入る)。
+   - 入力は手法の自然な形で、コマンドライン引数から受け取る。画像や動画のパスと、問い (点の座標、文の質問、対象の指定など) を渡す。データセットの索引ファイル (`queries.jsonl` など) や採点用の正解は要らないようにする。
+   - モデル、設定、プロンプト、前処理、後処理は、ベンチマークの runner と同じ関数を import して使う。書き直さない。引数は `_paper_default_args.json` の paper-default のまま。
+   - 出力は、機械が読める答え (JSON) と、答えを入力の上に描いた画像や動画。外部のサーバ (vLLM など) が要るなら、起動方法を `--help` と usage に書く。
+2. Step 3b で runner が答えた同じ件を `infer_one.py` にも渡し、答えが一致する (または生成の揺らぎの範囲に収まる) ことを確かめる。合わなければ runner との違いを直す (Tier 1)。`attempts.tsv` の `intent` には「single-query program equivalence check」と書く。
+3. 2〜3 件の入出力を `reports/samples/` に残す (sample-embedder)。使い方 (コマンド例と入力の形) は usage-documenter で `report.json` の usage に載せる。人が手持ちのデータで試すときの入口がこのプログラムになる。
+
+**MUST NOT**: 一問一答のために、データセット形式のフォルダを 1 件ぶん作って runner を回すだけで済ませる (入力の形が手持ちのデータに合わず、使い回せない)。
 
 ---
 

@@ -23,6 +23,8 @@ if name == "docker" and args[:2] == ["image", "inspect"]:
     if "--format" in args:
         if "host.uid" in args[-1]:
             print(f"{os.getuid()}:{os.getgid()}")
+        elif "skills-hash" in args[-1]:
+            print(os.environ.get("IMAGE_SKILLS_HASH", ""))
         else:
             print(os.environ.get("IMAGE_AGENT", args[2].removeprefix("paper-reproduce-")))
 elif name == "git" and args[0] == "clone":
@@ -41,6 +43,18 @@ elif name == "nvidia-smi":
 elif name == "gh":
     sys.exit(1)
 """
+
+
+def skills_hash() -> str:
+    """The checksum bootstrap.sh stores as the image label (same pipeline)."""
+    pipeline = (
+        "cd paper-reproduce-skills && find . -type f ! -path './tests/*' "
+        "! -name '*.pyc' ! -name '.DS_Store' | LC_ALL=C sort "
+        "| while IFS= read -r f; do cksum \"$f\"; done | cksum | awk '{print $1}'"
+    )
+    return subprocess.run(
+        ["bash", "-c", pipeline], cwd=ROOT, text=True, capture_output=True, check=True
+    ).stdout.strip()
 
 
 @pytest.fixture
@@ -72,6 +86,8 @@ def launch_env(tmp_path: Path) -> dict[str, str]:
         "WORKSPACE_DIR": str(tmp_path / "work spaces"),
         "LOCK_DIR": str(tmp_path / "gpu locks"),
         "MANUAL_ASSETS_DIR": str(tmp_path / "no-assets"),
+        # An image built from the current skills: no rebuild unless a test says so.
+        "IMAGE_SKILLS_HASH": skills_hash(),
     }
     return env
 
@@ -319,3 +335,13 @@ def test_full_level_and_claude_model_settings(launch_env, agent, batch) -> None:
             assert args[-4:] == ["--model", "test-model", "--effort", "high"]
         else:
             assert "--model" not in args and "--effort" not in args
+
+
+def test_changed_skills_rebuild_the_image(launch_env) -> None:
+    launch_env["IMAGE_SKILLS_HASH"] = "stale"
+    result = run(BOOTSTRAP, launch_env, "https://example.test/one.git")
+    assert result.returncode == 0, result.stderr
+    builds = [args for args in calls(launch_env, "docker") if args[0] == "build"]
+    assert builds, "an image built from older skills must be rebuilt"
+    assert f"paper-reproducer.skills-hash={skills_hash()}" in builds[0]
+

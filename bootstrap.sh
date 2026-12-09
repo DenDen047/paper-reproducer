@@ -211,11 +211,19 @@ HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
 IMAGE_UID_LABEL=""
 IMAGE_AGENT_LABEL=""
+IMAGE_SKILLS_LABEL=""
+# スキル・scripts・entrypoint はイメージに COPY されるので、編集しても再ビルド
+# するまでコンテナには届かない。中身のチェックサムをラベルに持たせ、変わったら
+# 自動で再ビルドする (--rebuild を忘れて古いスキルで走るのを防ぐ)。
+SKILLS_HASH="$(cd "$DOCKERFILE_DIR" && find . -type f ! -path './tests/*' ! -name '*.pyc' ! -name '.DS_Store' \
+  | LC_ALL=C sort | while IFS= read -r f; do cksum "$f"; done | cksum | awk '{print $1}')"
 if docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
   IMAGE_UID_LABEL="$(docker image inspect "$IMAGE_NAME" \
     --format '{{ index .Config.Labels "host.uid" }}{{":"}}{{ index .Config.Labels "host.gid" }}' 2>/dev/null || true)"
   IMAGE_AGENT_LABEL="$(docker image inspect "$IMAGE_NAME" \
     --format '{{ index .Config.Labels "paper-reproducer.agent" }}' 2>/dev/null || true)"
+  IMAGE_SKILLS_LABEL="$(docker image inspect "$IMAGE_NAME" \
+    --format '{{ index .Config.Labels "paper-reproducer.skills-hash" }}' 2>/dev/null || true)"
 fi
 NEED_BUILD=0
 if [[ "$REBUILD" == "1" ]]; then NEED_BUILD=1
@@ -225,6 +233,9 @@ elif [[ "$IMAGE_UID_LABEL" != "${HOST_UID}:${HOST_GID}" ]]; then
   NEED_BUILD=1
 elif [[ "$IMAGE_AGENT_LABEL" != "$AGENT" ]]; then
   log "image agent '$IMAGE_AGENT_LABEL' does not match '$AGENT' — rebuilding"
+  NEED_BUILD=1
+elif [[ "$IMAGE_SKILLS_LABEL" != "$SKILLS_HASH" ]]; then
+  log "skills/scripts changed since the image was built — rebuilding"
   NEED_BUILD=1
 fi
 if [[ "$NEED_BUILD" == "1" ]]; then
@@ -245,6 +256,7 @@ if [[ "$NEED_BUILD" == "1" ]]; then
     --build-arg "CLAUDE_CODE_BUILD=$CLAUDE_CODE_BUILD" \
     --label "host.uid=${HOST_UID}" \
     --label "host.gid=${HOST_GID}" \
+    --label "paper-reproducer.skills-hash=${SKILLS_HASH}" \
     -t "$IMAGE_NAME" "$DOCKERFILE_DIR"
 else
   log "image $IMAGE_NAME already present (use --rebuild to force)"

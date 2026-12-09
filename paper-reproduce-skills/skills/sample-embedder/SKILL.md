@@ -207,6 +207,8 @@ else:
 
 認識系（mask / bbox / keypoint）は pre-visualized overlay RGB がある場合のみ採用。座標/raw mask のみなら `unknown` + note。`mv_to_nerf` は orbit 動画なしなら `unknown`。
 
+**手持ちのデータの item** (reimplement Phase 3 Step 3d): 論文既定の実行の item の後に、試した件ごとに 1 item を同じ category・type で加える。入力は `custom_outputs/<sample>/input/` (変換後) か `/samples` の元ファイルを、出力は `custom_outputs/<sample>/` の代表 1 つを `reports/samples/custom/<sample>/` にコピーする (サイズ制約と glb 化は他の item と同じ)。`label` は「手持ちのデータ: <名前>」(en: "Your data: <name>")、`metadata` に上の表の値に加えて `"source": "custom"`、`"sample_path"` (`$SAMPLES_DIR` からの相対)、`"note"` (見た目の所感 1〜2 文) を入れる。失敗した件は item にせず、`attempts.tsv` に残すだけにする。
+
 ## Step 4.5.5: 3D Gaussian の主出力を動画化 (`mv_to_gaussians` のみ)
 
 Three.js の `gaussian-splats-3d` viewer は標準 3DGS スキーマ (`f_dc_*`, `scale_0..2`, `rot_0..3`, `opacity` 等) を前提とする。論文派生 (2DGS / Scaffold-GS / GoF / GeoGS / Mip-Splatting 等) はスキーマを拡張・改変するため、**ブラウザでのレンダリングが失敗または不正表示**になる。確実な可視化のため、`mv_to_gaussians` の **主出力を動画 (.mp4) に切り替える**。

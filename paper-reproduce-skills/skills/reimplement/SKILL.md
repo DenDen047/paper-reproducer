@@ -1,6 +1,6 @@
 ---
 name: reimplement
-description: User-invoked orchestration to fully reproduce a CV paper GitHub repository (clone → dep analysis → Pixi env build → inference/training → report). Triggers ONLY when the user types `/reimplement` or `/paper-reproduce:reimplement`. Do NOT auto-invoke based on description match — this skill executes side-effectful operations (git clone, Pixi env build, multi-hour training, archive creation). CWD must be a clone of the target repository. Phase 1 / Phase 4 are gated by JSON Schema validation (schemas/analysis.schema.json, schemas/report.schema.json) to prevent 4 known judgment errors (samples mesh+.ply / paper_claims empty without reason / reproduction_mode mis-classification / feasibility.blockers schema drift).
+description: User-invoked CV paper reproduction (dependency analysis → Pixi environment → inference/training → validated report). Start only on explicit /reimplement or /paper-reproduce:reimplement in Claude Code, or $paper-reproduce:reimplement in Codex. CWD must be a clone of the target repository. Executes environment builds, potentially multi-hour training, commits, and archives.
 disable-model-invocation: true
 allowed-tools: Bash Read Write Edit Glob Grep Agent
 ---
@@ -22,14 +22,32 @@ Phase 0 → Phase 4 を順に実行する。**詳細ロジックは下位スキ�
 
 どちらのレベルでも `report.json.reproduce_level` に値を記録する (schema required)。inference の success は「推論再現の成功」であり claim 検証を含意しない — その区別は `reproduce_level` と `claims_verification[].status=not_evaluated` がレポート上で明示する。
 
+## Claude Code / Codex 共通の実行契約
+
+Docker 内の `/paper-reproduce-skills` をスキル・scripts・schemas・templates の基準ディレクトリとする。本書の `skills/...` などはこのディレクトリから解決し、作業ディレクトリは再現対象 repo のまま保つ。下位スキルは該当 `SKILL.md` を読み、同じエージェントで実行できる。frontmatter の `allowed-tools` は Claude Code 用の名前であり、Codex では実際に提供されたシェル・ファイル編集・画像確認ツールを使う。
+
+`ScheduleWakeup` が無い場合は以下の待機手順を使う。claim の判定は両クライアントとも同梱の `scripts/check_claims.py` に委ねる。
+
+## 無人実行 (`PAPER_REPRODUCER_HEADLESS=1`)
+
+`bootstrap.sh --headless` / `--check-access` / `--wait-access` では、`scripts/headless_run.sh` がこのスキルを `claude -p` (Codex は `codex exec`) で起動する。この形ではターンを終えた時点でプロセスが終わるので、次を守る:
+
+- **待つためにターンを終えない**。`ScheduleWakeup` や、ターンを終えて通知を待つ道具は使わない。長い処理は background で起動して PID とログを `reports/` に保存し、Bash で `sleep` を挟みながら確認を繰り返す (1 回の Bash 呼び出しは 9 分以内)。最終メッセージは Phase 4 を終えた後にだけ出す。
+- 途中でターンが終わると runner が同じセッションを再開する (「Continue the ... run」で始まるプロンプト)。そのときは `reports/attempts.tsv`、`git log`、保存した PID を見て、終わった Phase をやり直さず、走っている処理を二重に起動しない。
+- **`REIMPLEMENT_STOP_AFTER=phase1`** が設定されていれば、Phase 0 と Phase 1 (Exit Gate と申請一覧の作成まで) を終えたところで止まり、`reports/access.md` の中身を最終メッセージとして出す。Phase 2 以降には進まない。後で「Access requests are now granted」で始まるプロンプトで再開されたら、`reports/analysis.json` を作り直さずに Phase 2 から続ける。
+
+## 手持ちのデータ (`$SAMPLES_DIR`)
+
+`bootstrap.sh --samples <dir>` (または `PAPER_REPRODUCER_SAMPLES`) を指定すると、手持ちのデータが `/samples` に読み取り専用でマウントされ、`SAMPLES_DIR=/samples` が渡される。このときは Phase 3 Step 3d で、学習済みモデルを手持ちのデータに当てて定性的に確かめる。試用の目的は「論文の数値の再現」ではなく「手持ちのデータでどれくらいの結果になるかを目で見ること」なので、`REPRODUCE_LEVEL=inference` のままベンチマークのデータは取らない。
+
 ## Phase 契約一覧 (compact reference)
 
 | Phase | 主役 SKILL | 出力 | Exit Gate |
 |---|---|---|---|
 | 0 Init | (orchestration) | `reports/`, `attempts.tsv`, `_baseline_sha` | Pre-flight 5 項目通過 |
-| 1 解析 | `repo-analyzer` | `reports/analysis.json` | `check-jsonschema` で `schemas/analysis.schema.json` に validate |
+| 1 解析 | `repo-analyzer` | `reports/analysis.json`, `reports/access.{json,md}` | `check-jsonschema` で `schemas/analysis.schema.json` に validate + `scripts/check_access.sh` 実行 |
 | 2 環境 | `pixi-env-builder` / `dep-converter` / `cuda-dependency-resolver` | `pixi.toml` / `pixi.lock` | `pixi install` 成功 + `torch.cuda.is_available()==True` |
-| 3 推論 | `experiment-loop` (Tier) | `reports/telemetry.json`, 推論出力 | デモ/推論コマンド成功 |
+| 3 推論 | `experiment-loop` (Tier) | `reports/telemetry.json`, 推論出力 (`benchmark_only` なら `tools/infer_one.py`、`$SAMPLES_DIR` があれば手持ちのデータの出力) | デモ/推論コマンド成功 (`benchmark_only` なら数件の runner と `infer_one.py` の一致、`$SAMPLES_DIR` があれば Step 3d の試用を記録) |
 | 3.5 学習+claim 検証 (`REPRODUCE_LEVEL=full` のみ) | `experiment-loop` | `reports/training_metrics.json`, eval 出力, `reports/_claims.json` | `scripts/check_claims.py` 完了 (P0-C) |
 | 4 報告 | `usage-documenter` / `sample-embedder` / `webui-builder` / `templates/RENDERING.md` | `reports/report.{json,html}`, `reports/webui/`, アーカイブ | `check-jsonschema` で `schemas/report.schema.json` に validate |
 
@@ -67,18 +85,23 @@ git stash                                       # 未コミット退避 (あれ�
 git remote -v                                   # repo URL 検出
 git submodule status                            # submodule 確認
 mkdir -p reports
-echo -e "attempt\tcommit\tphase\taction\tintent\tresult\terror_tier\terror_summary\tduration_s" > reports/attempts.tsv
-echo -e "reports/attempts.tsv\nreports/_baseline_sha" >> .gitignore
-git rev-parse HEAD > reports/_baseline_sha      # 既存リポの古い commit を duration 計算で誤って起点にしないため
+# 再開 (無人実行の再起動など) で既存の試行ログと起点を消さない
+if [ ! -f reports/attempts.tsv ]; then
+  echo -e "attempt\tcommit\tphase\taction\tintent\tresult\terror_tier\terror_summary\tduration_s" > reports/attempts.tsv
+  echo -e "reports/attempts.tsv\nreports/_baseline_sha\ncustom_outputs/" >> .gitignore
+  git rev-parse HEAD > reports/_baseline_sha    # 既存リポの古い commit を duration 計算で誤って起点にしないため
+fi
 ls                                              # 依存ファイル一覧 (Phase 1 事前情報)
 ```
+
+`reports/attempts.tsv` が既にあれば、前回の続きである。`reports/analysis.json` が `schemas/analysis.schema.json` を通るなら Phase 1 は作り直さず、`attempts.tsv` と `git log` から終わった Phase を見て、その次から始める。
 
 ### Pre-flight ガード (Phase 1 進入前に必ず通過、Tier 0 で修正)
 
 ```bash
 # 1. git identity
-git config user.email >/dev/null 2>&1 || git config user.email "claude@anthropic.com"
-git config user.name  >/dev/null 2>&1 || git config user.name  "Claude"
+git config user.email >/dev/null 2>&1 || git config user.email "paper-reproducer@localhost"
+git config user.name  >/dev/null 2>&1 || git config user.name  "Paper Reproducer"
 
 # 2. キャッシュ書き込み権限 (.cache 不可なら HF_HOME / TORCH_HOME / MPLCONFIGDIR を /tmp に逃がす)
 for d in "$HOME/.cache" /tmp; do [ -w "$d" ] || echo "WARN: $d not writable"; done
@@ -113,6 +136,16 @@ check-jsonschema --schemafile /paper-reproduce-skills/schemas/analysis.schema.js
 ```
 
 失敗時は `experiment-loop` の `Tier 2-config` (= analysis.json shape を修正して再生成) として処理し、Phase 2 に進ませない。
+
+### 申請一覧の作成 (Phase 1 の最後に MUST)
+
+GPU を使う前に、人が申請や登録をしないと取れない重み・データを洗い出す。`analysis.json.access_requirements[]` (repo-analyzer Step 7.8) と `manual_assets[]` を、決定論的スクリプトが確かめる:
+
+```bash
+bash /paper-reproduce-skills/scripts/check_access.sh   # reports/access.json と reports/access.md を書く
+```
+
+Hugging Face の申請制 repo は、手元のトークンで実際にファイルを取れるかまで確かめる (`granted` / `not_granted` / `not_found`)。手動資産は `/manual-assets` にあるか (`present` / `missing`)、確かめようのない登録フォームなどは `manual_check` になる。終了コード 10 (inference / custom に要るものが未承認) でも止まらずに Phase 2 へ進む (NEVER STOP。申請待ちは `--wait-access` の runner が受け持つ)。`not_granted` / `missing` / `manual_check` の項目は Phase 4 Step 1.7 で `next_actions` に入れる。`REIMPLEMENT_STOP_AFTER=phase1` ならここで止まる (「無人実行」節)。
 
 このゲートで防ぐもの:
 - `feasibility.blockers` の string ↔ object ドリフト
@@ -226,7 +259,8 @@ attempt loop 開始前に必ず実施し、**物理的成果物として `report
    }
    ```
 3. 抽出が困難 (configs / README に明示なし、CLI default のみ) の場合は `defaults={}` で保存し、`notes` に「argparse default に委ねる」旨を記録。空の `_paper_default_args.json` を残すこと自体は許可される (= Step 3a 完了の証跡)
-4. **MUST NOT**: `_paper_default_args.json` を作らずに Step 3b に進む / 抽出値を Claude が "smoke 用に縮小" して保存する (= 改ざん)
+4. **MUST NOT**: `_paper_default_args.json` を作らずに Step 3b に進む / 抽出値をエージェントが "smoke 用に縮小" して保存する (= 改ざん)
+5. 推論の入口の種類を `entrypoint_kind` として同じファイルに記録する。入力 1 件から出力を作るデモや推論スクリプトがあれば `"single_input"`、README の推論がベンチマークの実行 (データセットの全件に答えて採点する runner) しか無ければ `"benchmark_only"`。`benchmark_only` のときは Step 3c が必須になる
 
 #### Step 3b: paper-default attempt + experiment-loop
 
@@ -236,13 +270,39 @@ attempt loop 開始前に必ず実施し、**物理的成果物として `report
 
 | 結果 | 次の動作 |
 |---|---|
-| **success** | Phase 4 へ (`reproduction_mode=inference_only`) または Phase 3.5 へ (`train_*`) |
+| **success** | Phase 4 へ (`reproduction_mode=inference_only`) または Phase 3.5 へ (`train_*`)。`entrypoint_kind=benchmark_only` なら先に Step 3c、`$SAMPLES_DIR` があれば続けて Step 3d |
 | **OOM (Tier 2-hardware)** | OOM ladder。各 ladder step の `intent` に「OOM で {param} を半減 (Step N)」のような **物理理由** を明記。`"to save time"` / `"for quick smoke"` / `"短時間で動作確認"` は禁止 (= Tier 0 違反) |
 | **コード修正で直る (Tier 1 / 2-config)** | 修正後、**再度 paper-default の全値で実行**。reduced-param で「とりあえず動かす」は **MUST NOT** |
 
 **reduced-param 試行** (= デフォルトより小さい値、`reduced_demo_modes` 含む) は **paper-default attempt が success になった後** の追加 attempt としてのみ許可。`attempts.tsv` に paper-default success の行 (= `intent` に `P0-E paper-default attempt` を含む success 行) が無いまま Phase 4 に進むのは **Tier 0 違反**。
 
 `experiment-loop` の `inference` 判定フロー (4-Tier) は Step 3b の中で発動する。詳細は `skills/experiment-loop/SKILL.md` 参照。
+
+- **`entrypoint_kind=benchmark_only` のとき**: P0-E reference attempt は、ベンチマークの runner を paper-default の全引数のまま、runner 自身の件数指定 (`--limit` など。無ければ数件だけを入れたデータフォルダ) で **数件 (目安 3〜5 件) に限って** 実行する。件数はモデルの引数ではないので reduced-param には当たらない。`intent` には「P0-E paper-default attempt (benchmark_only, N items)」と件数を書く。`REPRODUCE_LEVEL=inference` でベンチマークの全件を回すのは MUST NOT (数時間かかり、claim は評価しない)。
+
+### Step 3c: 一問一答の推論プログラム (`entrypoint_kind=benchmark_only` のときに MUST)
+
+推論の入口がベンチマークの runner しか無い手法は、そのままでは手持ちのデータで試せない。Step 3b の数件が success になったら、**入力 1 件を渡すと答えを 1 件返すプログラム**を作り、それで試す。
+
+1. リポジトリに `tools/infer_one.py` を作って commit する (アーカイブに入る)。
+   - 入力は手法の自然な形で、コマンドライン引数から受け取る。画像や動画のパスと、問い (点の座標、文の質問、対象の指定など) を渡す。データセットの索引ファイル (`queries.jsonl` など) や採点用の正解は要らないようにする。
+   - モデル、設定、プロンプト、前処理、後処理は、ベンチマークの runner と同じ関数を import して使う。書き直さない。引数は `_paper_default_args.json` の paper-default のまま。
+   - 出力は、機械が読める答え (JSON) と、答えを入力の上に描いた画像や動画。外部のサーバ (vLLM など) が要るなら、起動方法を `--help` と usage に書く。
+2. Step 3b で runner が答えた同じ件を `infer_one.py` にも渡し、答えが一致する (または生成の揺らぎの範囲に収まる) ことを確かめる。合わなければ runner との違いを直す (Tier 1)。`attempts.tsv` の `intent` には「single-query program equivalence check」と書く。
+3. 2〜3 件の入出力を `reports/samples/` に残す (sample-embedder)。使い方 (コマンド例と入力の形) は usage-documenter で `report.json` の usage に載せる。人が手持ちのデータで試すときの入口がこのプログラムになる。
+
+**MUST NOT**: 一問一答のために、データセット形式のフォルダを 1 件ぶん作って runner を回すだけで済ませる (入力の形が手持ちのデータに合わず、使い回せない)。
+
+### Step 3d: 手持ちのデータでの試用 (`$SAMPLES_DIR` があるときに MUST)
+
+Step 3b の paper-default attempt (と必要なら Step 3c) が success になった後に行う。`$SAMPLES_DIR` が空か未設定なら skip し、`attempts.tsv` には何も書かない。
+
+1. **入口を決める**。`benchmark_only` なら Step 3c の `tools/infer_one.py`。`single_input` で、デモや推論スクリプトが任意の入力パスを受け取れるならそれを使う。決め打ちの例のパスしか読まない、またはデータセット形式のフォルダを要求するなら、Step 3c と同じ規則 (repo の関数を import し、paper-default の引数のまま、出力は機械が読める形と可視化) で `tools/infer_one.py` を作って commit する。
+2. **入力を選ぶ**。`ls -R $SAMPLES_DIR` (大きければ 2 階層まで) と、あれば `$SAMPLES_DIR/README*` を読み、手法の入力の種類 (1 枚の画像、動画、多視点画像、ステレオ対、点群、人物の動画など) に合うものを選ぶ。合うものから最大 `${SAMPLES_MAX:-5}` 件を、種類の違うもの (被写体・場面) が混ざるように選ぶ。`$SAMPLES_DIR/_always.txt` に書かれたパス (1 行 1 件、`$SAMPLES_DIR` からの相対) は、入力の種類が合えば件数に関係なく必ず含める。合うものが 1 件も無ければ、その旨を `attempts.tsv` (`result=failed`、`intent` に「custom samples: no matching input」) と `next_actions` に書いて終わる。
+3. **形を合わせる**。手法が要求する形への変換 (フレームを抜き出す、1 枚の画像を短い静止動画にする、解像度の上限に合わせて縮める、カメラのパラメータの書式を変えるなど) は、元のデータを書き換えずに `custom_outputs/<sample>/input/` に作る。どの変換をしたかを記録する。論文既定の引数は変えない (P0-E。OOM のときだけ OOM ladder に従う)。
+4. **走らせる**。1 件ごとに 1 attempt とし、`attempts.tsv.intent` に「custom sample: <相対パス>」と書く。出力は `custom_outputs/<sample>/` に置く (`custom_outputs/` は `.gitignore` 済み。生の出力は大きいので git に入れない)。1 件が失敗しても残りは続ける。
+5. **黙った失敗を見逃さない**。終了コード 0 でも、期待した出力ファイルがあり空でないこと、モデルが GPU で動いたこと (Step 2.5 と同じ確かめ方)、重みが取れずに別の方式へ切り替わった旨のログ (fallback / falling back / using CPU など) が無いことを確かめる。満たさなければその attempt は `failed` とし、理由を `error_summary` に書く。
+6. **レポートに載せる**。sample-embedder (Phase 4 Step 1.6) で、各件の入力と代表的な出力を `reports/samples/` に入れ、`samples.items[]` に `metadata.source: "custom"` と `metadata.sample_path` (`$SAMPLES_DIR` からの相対) を付けて加える。`label` は「手持ちのデータ: <名前>」(en: "Your data: <name>")。入口のコマンド (`./bootstrap.sh --exec <repo> -- <cmd>` で手元から流せる形) を usage-documenter で `usage.quickstart` か `usage.advanced` に載せる。結果の見た目の所感 (うまくいった点、崩れた点) を `next_actions` ではなく各 item の `metadata.note` に 1〜2 文で書く。
 
 ---
 
@@ -291,11 +351,13 @@ mkdir -p reports/eval
 pixi run python {eval_command} 2>&1 | tee reports/eval/run.log
 ```
 
-**(2) observed 抽出 (zero-context サブエージェント)**: metric 名一覧だけを渡し (**paper_target は渡さない** = 目標値へ数字を寄せるバイアスの遮断)、`Agent` tool で新規サブエージェントに抽出させる:
+**(2) observed 抽出 (zero-context サブエージェント)**: metric 名一覧だけを渡し (**paper_target は渡さない** = 目標値へ数字を寄せるバイアスの遮断)、利用中のクライアントのサブエージェント機能（Claude Code の `Agent`、Codex の `spawn_agent` 等）で、会話を継承しない新規サブエージェントに抽出させる:
 
 ```bash
 jq '{results: [.paper_claims[] | {id, metric_name}]}' reports/analysis.json > reports/_claims_metrics.json
 ```
+
+サブエージェント機能が提供されていない場合は `reports/_observed.json` に `{"results": []}` を保存し、その制約を記録して (3) へ進む。親エージェントの自己申告で実測値を埋めない。
 
 サブエージェントへの指示 (会話 context を持たない新規 Agent で実行):
 - 入力: `reports/_claims_metrics.json` の metric 一覧と `reports/eval/` 以下のファイルのみ。それ以外の事前情報を与えない
@@ -326,9 +388,9 @@ fi
 
 `claims_verification[]` の status enum は `schemas/report.schema.json` で enforce。`status ∈ {matched, within_tolerance}` の行は `observed` / `evidence_path` 非 null が schema で必須 (= 根拠なしの「再現成功」はゲートを通らない)。
 
-### ScheduleWakeup の使い方 (P3-B との組み合わせ)
+### 長時間処理の待機 (P3-B との組み合わせ)
 
-数時間の training は `ScheduleWakeup` で待つ。prompt に **「もし既に完了していたら status だけ報告して終了 — do NOT re-run」** を必ず含める (race ahead 防止)。詳細は下記「核心原則 § Wakeup idempotency」。
+数時間の training は下記「核心原則 § 長時間処理の待機と idempotency」に従って待つ。完了済みの処理を再起動せず、保存済み PID・終了コード・ログから後続 Phase を再開する。
 
 ---
 
@@ -380,6 +442,7 @@ pixi run python /paper-reproduce-skills/scripts/snapshot_env.py reports/environm
 - `success`: 検証済み quickstart / advanced 未検証項目 / 別入力で再生成 / ベンチマーク (典型 2-4 件)
 - `partial`: 未達 Phase 特定と指示 / `errors` 解消手順 / 軽量パラメータ (典型 3-5 件)
 - `failed`: Tier 別根本原因 / 代替アプローチ / 各 `errors[]` 修正候補 / `gpu_arch_incompatible` あれば高優先度 (典型 3-6 件)
+- **status に関係なく**: `reports/access.json` の `not_granted` / `missing` / `manual_check` の項目を 1 件ずつ入れる。`needed_for` が `inference` か `custom` なら `priority=high`、`claims` なら `medium`。`action` は申請先 (URL) と何をするか、`cost=external_data`。申請が通った後の再実行コマンド (`./bootstrap.sh --wait-access <repo_url>`) を `command` に書く
 
 **原則**:
 - 各項目は独立実行可能。前後依存が強ければ 1 項目にまとめる
@@ -407,7 +470,7 @@ pixi run python /paper-reproduce-skills/scripts/snapshot_env.py reports/environm
 | `hardware` | GPU/CPU/RAM/disk 不足 (= 強い PC で動く)。`errors[]` に `OOM`, `no kernel image`, `gpu_arch_incompatible` (Step 4 まで失敗), `disk_full`, `vram_insufficient` | 橙 |
 | `fixable` | 設定/コード/依存修正で動く。`broken_setup_script`, `syntax_error`, `version_mismatch` 等。Tier 0 / 1 / 2-config 主因 | 黄 |
 
-**MUST**: `errors[]` が空でも `status != success` なら何かしら判定 (Phase 2 SegFault 等の未分類は `fixable`)。判定は `errors[]` と `attempts.tsv` から Claude が推論 (機械的ヒューリスティクスではなく文脈判断)。
+**MUST**: `errors[]` が空でも `status != success` なら何かしら判定 (Phase 2 SegFault 等の未分類は `fixable`)。判定は `errors[]` と `attempts.tsv` からエージェントが推論 (機械的ヒューリスティクスではなく文脈判断)。
 
 ### Step 1.8: 関連 GitHub Issue / PR の集約検索
 
@@ -685,7 +748,7 @@ WebUI:    http://localhost:{WEBUI_HOST_PORT}/        # webui.generated=true の�
 **実行時間の扱い**:
 
 - 推論 1 回が数分→1 時間でも、デフォルトで完走させる (= 待つ)
-- training は `ScheduleWakeup` で待つ。8 時間でも問題ない (Phase 3.5 と同じ運用)
+- training は下記の待機手順で待つ。8 時間でも問題ない (Phase 3.5 と同じ運用)
 - 「時間がかかる」だけを理由に `status=partial` / `failed` にしない (= 失敗判定は claim 達成可否のみ、所要時間で決まらない)
 - `experiment-loop` の tier 判定に**実行時間は影響しない** (= 数時間かかっても tier0/1/2 にならない)
 
@@ -700,7 +763,11 @@ OK: curl -o /workspaces/.../data/Points.zip URL &
 
 repo 内ツールが相対パス前提なら `(cd repo && tool args)` でサブシェルに閉じ込める。
 
-### ScheduleWakeup の idempotency (P3-B)
+### 長時間処理の待機と idempotency (P3-B)
+
+無人実行 (`PAPER_REPRODUCER_HEADLESS=1`) では `ScheduleWakeup` を使わず、下の「`ScheduleWakeup` が無い場合」の手順で待つ (「無人実行」節)。
+
+利用中のクライアントに `ScheduleWakeup` が実在する場合は次のパターンを使う。
 
 ```
 ScheduleWakeup({
@@ -712,7 +779,9 @@ ScheduleWakeup({
 })
 ```
 
-Phase 3 長期 DL / Phase 3.5 training を待つ場合は必ずこのパターン。
+`ScheduleWakeup` が無い場合（Codex CLI など）は、シェルツールが返した実行セッションを保持し、提供された待機・出力取得ツールで同じ処理を追跡する。background 実行なら実 PID・ログ・終了コードを repo の `reports/` に保存し、`scripts/training_watcher.py` の監視結果も確認する。1 回の待機は 60 秒以内とし、完了まで繰り返す。セッションが失われても PID と成果物を確認してから再開し、同じ学習を重複起動しない。
+
+数時間後の再試行にも同じルールを適用する。起床ツールが無ければ実行セッション内で待機を継続し、予約が作られたとは報告しない。
 
 ### Watcher loop は実 PID 監視 (P3-A2)
 

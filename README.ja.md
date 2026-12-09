@@ -20,7 +20,7 @@
   <img alt="Status: early OSS" src="https://img.shields.io/badge/status-early_OSS-2ea44f">
 </p>
 
-`paper-reproducer` は、GitHub上のCV論文リポジトリを再現するための Claude Code プラグインです。対象リポジトリをcloneし、依存ファイルを解析し、Pixi環境へ変換し、実行可能な推論・デモ経路を走らせ、失敗時は診断しながらリトライし、最後に再現レポートを出力します。
+`paper-reproducer` は、Claude Code または Codex CLI を使って GitHub上のCV論文リポジトリを再現するツールです。対象リポジトリをcloneし、依存ファイルを解析し、Pixi環境へ変換し、実行可能な推論・デモ経路を走らせ、失敗時は診断しながらリトライし、最後に再現レポートを出力します。
 
 狙っているのは、AIコンサル・受託開発・応用研究で毎回重くなる「この論文コードは動くのか」「どこで詰まるのか」「顧客やチームに渡せる根拠は何か」を短時間で見える化することです。
 
@@ -54,7 +54,7 @@
 前提ツール:
 
 - Docker
-- Claude Code
+- Claude Code または Codex のアカウント（選択した CLI だけを Docker イメージに同梱）
 - Python 3
 - GPUを使う場合は NVIDIA Container Toolkit
 - バッチモードでは `tmux` と `flock`
@@ -76,6 +76,34 @@ Claude Code がコンテナ内で起動したら、次を実行します。
 ```bash
 $ ./bootstrap.sh --lang en https://github.com/some-user/some-paper.git
 ```
+
+### Codex を使う
+
+`--agent codex` で切り替えます。
+
+```bash
+./bootstrap.sh --agent codex https://github.com/some-user/some-paper.git
+```
+
+コンテナ内で Codex が起動したら、次を実行します。
+
+```text
+$paper-reproduce:reimplement
+```
+
+Claude Code と同じスキル・スキーマ・レポートテンプレートを使います。イメージは `paper-reproduce-codex` と `paper-reproduce-claude` に分かれ、選択した CLI だけを含みます。`IMAGE_NAME` で名前を指定した場合も、別エージェント用なら自動で再ビルドされます。既定は Claude Code で、`--agent claude` でも明示できます。
+
+ホストの `${CODEX_HOME:-~/.codex}` を読み書き可能な状態でマウントし、設定・ログイン情報・更新されたトークンを引き継ぎます。モデルと reasoning effort は `config.toml` の設定に従います。コンテナ内ではファイル形式の認証情報を使うため、ホストのログインが OS のキーチェーンに保存されている場合は、先に次を実行してください。
+
+```bash
+codex -c 'cli_auth_credentials_store="file"' login
+# API キーで認証する場合は標準入力から渡す:
+printenv OPENAI_API_KEY | codex -c 'cli_auth_credentials_store="file"' login --with-api-key
+```
+
+ログイン情報が無い場合は、コンテナ内で **Sign in with Device Code** を選択できます（[Codex の認証手順](https://learn.chatgpt.com/docs/auth#login-on-headless-devices)）。コンテナ用の設定を分ける場合は `CODEX_HOME` に別ディレクトリを指定してください。選択した設定にホスト固有の MCP コマンド・フック・絶対パスがある場合、Linux コンテナ内でも使える必要があります。マウントする設定ディレクトリは選択した CLI のものだけです。
+
+両 CLI とも内部の承認プロンプトを無効にし、Docker を実行境界として動作します。マウント先は書き込み可能です。Codex 用スキルは公式の[スキル検出パス](https://learn.chatgpt.com/docs/build-skills#where-to-save-skills)である `/etc/codex/skills` から読み込みます。
 
 ## 出力例
 
@@ -148,9 +176,30 @@ flowchart TD
 ```bash
 ./bootstrap.sh url1.git url2.git url3.git
 ./bootstrap.sh --repos repos.txt
+./bootstrap.sh --agent codex --repos repos.txt
 ```
 
 GPU環境では、空いているGPUを `--gpus device=N` で割り当て、`flock` により1つのGPUスロットを1ジョブだけが使うようにします。
+
+各ウィンドウは対話式です。Claude Code では `/reimplement`、Codex では `$paper-reproduce:reimplement` を入力してください。`--headless` を付けると、全ジョブを無人で走らせます（下の節を参照）。
+
+## 無人実行
+
+`--headless` を付けると、コンテナを裏で起動してすぐ戻ります。確認画面に答えたり、端末を見張ったりする必要はありません。
+
+```bash
+./bootstrap.sh --check-access https://github.com/some-user/some-paper.git   # 先に申請が要るものは？
+./bootstrap.sh --wait-access --samples ~/samples https://github.com/some-user/some-paper.git
+./bootstrap.sh --status
+```
+
+- **進み具合**は `WORKSPACE_DIR/.runs/<repo>/status.json` に書かれます（`running`、`resuming`、`waiting_usage_limit`、`waiting_access`、`needs_login`、`done`、`failed`）。`--status` で一覧できます。
+- **途中で止まったとき**は、レポートができる前にエージェントがターンを終えると、同じセッションを再開します（`PAPER_REPRODUCER_MAX_RESUMES` 回まで、既定 5）。
+- **利用上限**に達したら、解除されるまで待ってから再開します。
+- **ログイン**は走らせる前に確かめます。切れていれば `needs_login` で止まるので、ホストでログインし直して同じコマンドをもう一度実行してください。終わった作業は残ります。
+- **申請が要るもの**: `--check-access` は解析だけを行い、`reports/access.md` を書きます。中身は、論文が使う Hugging Face の申請制 repo（手元のトークンで取れるかを確認済み）、登録フォーム、ライセンスゲート資産の一覧です。`--wait-access` は同じ確認をした後、申請が通るまで GPU を使わずに待ち、それから再現します。
+- **手持ちのデータ**: `--samples <dir>`（または `PAPER_REPRODUCER_SAMPLES`）でフォルダを `/samples` に読み取り専用でマウントします。論文既定の実行の後、入力の種類が合うものに学習済みモデルを当てます。`<dir>/_always.txt` に書いたファイルは必ず含めます。結果はレポートに「手持ちのデータ」のサンプルとして載り、生の出力は `custom_outputs/` に残ります。
+- **後から別の入力で試す**: `./bootstrap.sh --exec <repo> -- <command>` で、再現と同じイメージとマウントのまま、再現済みの repo でコマンドを流せます（例: `pixi run python tools/infer_one.py ...`）。
 
 ## ライセンスゲート資産 (SMPL, SMAL, ...)
 
@@ -170,19 +219,34 @@ GPU環境では、空いているGPUを `--gpus device=N` で割り当て、`flo
 
 | オプション | 役割 |
 |---|---|
+| `--agent <name>` | 使用する CLI。`claude`（既定）または `codex` |
 | `--repos <file>` | URLをファイルから読み込む |
 | `--rebuild` | Docker image を強制再ビルド |
 | `--fresh` | 既存cloneを削除して再clone |
+| `--full` | 学習と claim の定量検証まで実行（両エージェント共通） |
 | `--lang <code>` | レポート言語: `ja` または `en` |
 | `--serve` | 再現済み repo のレポート + 推論 WebUI を Claude Code 抜きで配信 |
 | `--list-assets` | 手動資産レジストリ（ライセンスゲートモデル）の状態を表示して終了 |
+| `--headless` | 裏のコンテナで無人実行（再開、利用上限の待機、ログインの確認） |
+| `--check-access` | 解析だけを行い、人の申請が要るものを一覧する（`reports/access.md`） |
+| `--wait-access` | 申請を確認し、申請制 repo が承認されるまで待ってから無人実行 |
+| `--samples <dir>` | 手持ちのデータを `/samples` にマウントし、学習済みモデルを試す |
+| `--status [repo]` | 無人実行の状態を表示して終了 |
+| `--exec <repo> -- <cmd...>` | 再現済み repo で、同じイメージとマウントのままコマンドを流す |
 | `-h`, `--help` | ヘルプ表示 |
 
 | 環境変数 | 役割 |
 |---|---|
+| `PAPER_REPRODUCER_AGENT` | 既定の CLI。`--agent` が優先 |
+| `IMAGE_NAME` | Docker イメージ名。既定は `paper-reproduce-<agent>` |
+| `CODEX_HOME` | ホストの Codex 設定・認証ディレクトリ。既定は `~/.codex` |
 | `WORKSPACE_DIR` | clone先。デフォルトは `~/paper-reproduce-workspaces` |
 | `MANUAL_ASSETS_DIR` | ライセンスゲート資産(SMPL/SMAL 等)の置き場。デフォルトは `./manual-assets`(gitignore 済み) |
 | `REPORT_LANG` | `--lang` と同じ。`--lang` が優先 |
+| `PAPER_REPRODUCER_SAMPLES` | `--samples` と同じ |
+| `PAPER_REPRODUCER_MAX_RESUMES` | 無人実行で、途中で止まったときに再開する回数。既定 `5` |
+| `PAPER_REPRODUCER_MAX_LIMIT_WAITS` | 無人実行で、利用上限を待つ回数。既定 `12` |
+| `ACCESS_POLL_S` / `ACCESS_WAIT_MAX_S` | `--wait-access` の確認間隔と最大待ち時間（秒）。既定 `300` / `259200` |
 | `WEBUI_PORT` | 推論 WebUI のホスト側ポート。デフォルト `7860`（使用中なら自動インクリメント） |
 | `REPORT_PORT` | レポートサーバのホスト側ポート。デフォルト `8000`（使用中なら自動インクリメント） |
 | `BIND_ADDR` | 公開ポートの bind 先。デフォルト `127.0.0.1`（LAN 公開は `0.0.0.0`） |
@@ -221,10 +285,12 @@ GPU環境では、空いているGPUを `--gpus device=N` で割り当て、`flo
 - コミットメッセージは [Conventional Commits](https://www.conventionalcommits.org/ja/v1.0.0/) に従います。
 - バージョニングは [Semantic Versioning 2.0.0](https://semver.org/lang/ja/) に従います。
 - リリースノートは [CHANGELOG.md](./CHANGELOG.md) を参照してください。
+- テストは `pytest -q tests/` で実行します（導入は `pixi global install pytest`）。起動テストでは CLI を置き換えるため Docker・GPU・認証情報は不要です。`CODEX_BINARY=codex pytest -q tests/` では実際の Codex によるスキル検出も確認します。CI ではこれらに加え、各イメージで選択した CLI の起動と、もう一方の CLI が入っていないことを確認します。
 
 ## References
 
 - [Pixi](https://pixi.sh/)
 - [Claude Code](https://www.claude.com/product/claude-code)
+- [Codex CLI](https://learn.chatgpt.com/docs/cli)
 - [karpathy/autoresearch](https://github.com/karpathy/autoresearch)
 - [denkiwakame - Pixi Advent Calendar 2024](https://denkiwakame.notion.site/2ba3175c6b6a80d19141f5407c39ad4e?v=2ba3175c6b6a80a7acfe000c6c1b2117)

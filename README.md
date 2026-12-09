@@ -177,7 +177,25 @@ Pass multiple URLs or a file of URLs to launch parallel jobs in `tmux`.
 
 In GPU environments, batch mode assigns free GPUs with `--gpus device=N` and `flock` so one GPU slot is used by one job at a time.
 
-Each window is interactive: enter `/reimplement` for Claude Code or `$paper-reproduce:reimplement` for Codex.
+Each window is interactive: enter `/reimplement` for Claude Code or `$paper-reproduce:reimplement` for Codex. Add `--headless` to run every job unattended instead (see below).
+
+## Unattended Runs
+
+`--headless` starts the run in a detached container and returns right away. Nobody has to answer prompts or watch a terminal.
+
+```bash
+./bootstrap.sh --check-access https://github.com/some-user/some-paper.git   # what must be requested first?
+./bootstrap.sh --wait-access --samples ~/samples https://github.com/some-user/some-paper.git
+./bootstrap.sh --status
+```
+
+- **Progress** is written to `WORKSPACE_DIR/.runs/<repo>/status.json` (`running`, `resuming`, `waiting_usage_limit`, `waiting_access`, `needs_login`, `done`, `failed`); `--status` lists all runs.
+- **Early stops**: when the agent ends its turn before the report exists, the same session is resumed (up to `PAPER_REPRODUCER_MAX_RESUMES`, default 5).
+- **Usage limits**: the run sleeps until the limit resets, then resumes.
+- **Login**: the CLI login is checked before the run starts. A logged-out CLI stops the run with `needs_login`; log in on the host and run the same command again. Finished work is kept.
+- **Access requests**: `--check-access` runs the analysis only and writes `reports/access.md`. It lists the gated Hugging Face repos (checked against your token), registration forms, and license-gated assets the paper needs. `--wait-access` does the same, waits without using the GPU until the gated repos are granted, then reproduces.
+- **Your own data**: `--samples <dir>` (or `PAPER_REPRODUCER_SAMPLES`) mounts a folder read-only at `/samples`. After the paper-default run, the trained model is run on matching inputs. Files listed in `<dir>/_always.txt` are always included. Results appear in the report as "Your data" samples. Raw outputs stay in `custom_outputs/`.
+- **More inputs later**: `./bootstrap.sh --exec <repo> -- <command>` runs a command in the reproduced repo with the same image and mounts, for example `pixi run python tools/infer_one.py ...`.
 
 ## License-Gated Assets (SMPL, SMAL, ...)
 
@@ -205,6 +223,12 @@ Check status anytime with `./bootstrap.sh --list-assets`. Missing assets never b
 | `--lang <code>` | Report language: `ja` or `en` |
 | `--serve` | Serve an already-reproduced repo (report + inference WebUI) without Claude Code |
 | `--list-assets` | Show manual-asset registry status (license-gated models) and exit |
+| `--headless` | Run unattended in a detached container (resume, usage-limit wait, login check) |
+| `--check-access` | Analyze only and list what needs a human request (`reports/access.md`) |
+| `--wait-access` | Check access, wait until gated repos are granted, then run unattended |
+| `--samples <dir>` | Mount your own data at `/samples` and try the trained model on it |
+| `--status [repo]` | Show unattended runs and exit |
+| `--exec <repo> -- <cmd...>` | Run a command in a reproduced repo with the same image and mounts |
 | `-h`, `--help` | Show help |
 
 | Environment variable | Purpose |
@@ -215,6 +239,10 @@ Check status anytime with `./bootstrap.sh --list-assets`. Missing assets never b
 | `WORKSPACE_DIR` | Host clone directory, default `~/paper-reproduce-workspaces` |
 | `MANUAL_ASSETS_DIR` | Dir for license-gated assets (SMPL/SMAL, ...), default `./manual-assets` (gitignored) |
 | `REPORT_LANG` | Same as `--lang`; overridden by `--lang` |
+| `PAPER_REPRODUCER_SAMPLES` | Same as `--samples` |
+| `PAPER_REPRODUCER_MAX_RESUMES` | Unattended: resumes after an early stop, default `5` |
+| `PAPER_REPRODUCER_MAX_LIMIT_WAITS` | Unattended: usage-limit waits, default `12` |
+| `ACCESS_POLL_S` / `ACCESS_WAIT_MAX_S` | `--wait-access`: poll interval and maximum wait in seconds, default `300` / `259200` |
 | `WEBUI_PORT` | Host port for the inference WebUI, default `7860` (auto-incremented when busy) |
 | `REPORT_PORT` | Host port for the report server, default `8000` (auto-incremented when busy) |
 | `BIND_ADDR` | Host bind address for published ports, default `127.0.0.1` (`0.0.0.0` exposes on the LAN) |

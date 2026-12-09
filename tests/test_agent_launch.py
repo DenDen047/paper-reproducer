@@ -42,6 +42,8 @@ elif name == "nvidia-smi":
         print("0")
 elif name == "gh":
     sys.exit(1)
+elif name == "docker" and args[:1] == ["ps"]:
+    print(os.environ.get("RUNNING_CONTAINERS", ""))
 """
 
 
@@ -345,3 +347,142 @@ def test_changed_skills_rebuild_the_image(launch_env) -> None:
     assert builds, "an image built from older skills must be rebuilt"
     assert f"paper-reproducer.skills-hash={skills_hash()}" in builds[0]
 
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize(
+    ("option", "mode", "wait"),
+    [("--headless", "run", "0"), ("--check-access", "check-access", "0"), ("--wait-access", "run", "1")],
+)
+def test_headless_single_runs_detached(launch_env, agent, option, mode, wait) -> None:
+    result = run(BOOTSTRAP, launch_env, "--agent", agent, option, "https://example.test/one.git")
+    assert result.returncode == 0, result.stderr
+    (launched,) = [args for args in calls(launch_env, "docker") if args[0] == "run"]
+    assert "-d" in launched and "-it" not in launched
+    assert launched[launched.index("--name") + 1] == "paper-reproduce-one"
+    assert f"HEADLESS_MODE={mode}" in launched and f"WAIT_ACCESS={wait}" in launched
+    image = f"paper-reproduce-{agent}"
+    assert launched[launched.index(image) + 1] == "headless"
+    if agent == "claude":
+        assert launched[-4:] == ["--model", "opus[1m]", "--effort", "xhigh"]
+    assert "--status one" in result.stderr
+
+
+def test_headless_refuses_a_second_copy(launch_env) -> None:
+    launch_env["RUNNING_CONTAINERS"] = "paper-reproduce-one"
+    result = run(BOOTSTRAP, launch_env, "--headless", "https://example.test/one.git")
+    assert result.returncode != 0
+    assert "already running" in result.stderr
+    assert not [args for args in calls(launch_env, "docker") if args[0] == "run"]
+
+
+def test_headless_batch_does_not_attach(launch_env) -> None:
+    launch_env["FAKE_GPU"] = "1"
+    launch_env["PAPER_REPRODUCER_MAX_RESUMES"] = "2"
+    result = run(
+        BOOTSTRAP, launch_env, "--headless", "https://example.test/one.git", "https://example.test/two.git"
+    )
+    assert result.returncode == 0, result.stderr
+    runs = [args for args in calls(launch_env, "docker") if args[0] == "run"]
+    assert len(runs) == 2
+    for args, name in zip(runs, ["one", "two"]):
+        assert "-it" not in args
+        assert args[args.index("--name") + 1] == f"paper-reproduce-{name}"
+        assert args[args.index("paper-reproduce-claude") + 1] == "headless"
+        assert "PAPER_REPRODUCER_MAX_RESUMES" in args
+    assert not [args for args in calls(launch_env, "tmux") if args[0] in {"attach", "switch-client"}]
+    assert len(calls(launch_env, "flock")) == 2
+
+
+@pytest.mark.parametrize(
+    "options",
+    [["--check-access", "--wait-access"], ["--headless", "--serve"]],
+)
+def test_conflicting_unattended_options(launch_env, options) -> None:
+    result = run(BOOTSTRAP, launch_env, *options, "https://example.test/one.git")
+    assert result.returncode != 0
+    assert not calls(launch_env, "docker")
+
+
+@pytest.mark.parametrize("from_env", [False, True])
+def test_samples_are_mounted_read_only(launch_env, tmp_path, from_env) -> None:
+    samples = tmp_path / "my samples"
+    samples.mkdir()
+    options = []
+    if from_env:
+        launch_env["PAPER_REPRODUCER_SAMPLES"] = str(samples)
+    else:
+        options = ["--samples", str(samples)]
+    result = run(BOOTSTRAP, launch_env, *options, "https://example.test/one.git")
+    assert result.returncode == 0, result.stderr
+    launched = next(args for args in calls(launch_env, "docker") if args[0] == "run")
+    assert f"{samples}:/samples:ro" in launched
+    assert "SAMPLES_DIR=/samples" in launched
+
+
+def test_missing_samples_directory_fails(launch_env, tmp_path) -> None:
+    result = run(BOOTSTRAP, launch_env, "--samples", str(tmp_path / "nope"), "https://example.test/one.git")
+    assert result.returncode != 0
+    assert "samples directory not found" in result.stderr
+    assert not [args for args in calls(launch_env, "docker") if args[0] == "run"]
+
+
+def test_exec_runs_a_command_in_the_reproduced_repo(launch_env, tmp_path) -> None:
+    (Path(launch_env["WORKSPACE_DIR"]) / "one").mkdir(parents=True)
+    samples = tmp_path / "s"
+    samples.mkdir()
+    result = run(
+        BOOTSTRAP, launch_env, "--samples", str(samples),
+        "--exec", "one", "--", "pixi", "run", "python", "tools/infer_one.py", "--input", "/samples/a b.jpg",
+    )
+    assert result.returncode == 0, result.stderr
+    (launched,) = [args for args in calls(launch_env, "docker") if args[0] == "run"]
+    image = launched.index("paper-reproduce-claude")
+    assert launched[image + 1:] == ["exec", "pixi", "run", "python", "tools/infer_one.py", "--input", "/samples/a b.jpg"]
+    assert launched[launched.index("-w") + 1] == "/workspaces/one"
+    assert f"{samples}:/samples:ro" in launched
+    assert not any(":/home/claude/.claude" in arg for arg in launched)
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [(["--exec", "one"], "needs a command"), (["--exec", "missing", "--", "ls"], "no such repo")],
+)
+def test_exec_errors(launch_env, args, message) -> None:
+    (Path(launch_env["WORKSPACE_DIR"]) / "one").mkdir(parents=True)
+    result = run(BOOTSTRAP, launch_env, *args)
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert not [a for a in calls(launch_env, "docker") if a[0] == "run"]
+
+
+def test_status_lists_runs_and_access(launch_env) -> None:
+    workspace = Path(launch_env["WORKSPACE_DIR"])
+    for repo, state in [("alpha", "running"), ("beta", "access_checked")]:
+        run_dir = workspace / ".runs" / repo
+        run_dir.mkdir(parents=True)
+        (run_dir / "status.json").write_text(json.dumps(
+            {"repo": repo, "state": state, "updated_at": "2026-12-09T00:00:00Z", "message": f"{repo} msg"}
+        ))
+    (workspace / "beta" / "reports").mkdir(parents=True)
+    (workspace / "beta" / "reports" / "access.md").write_text("# list\n- [未承認] Weights\n")
+    result = run(BOOTSTRAP, launch_env, "--status")
+    assert result.returncode == 0, result.stderr
+    assert "alpha\trunning (container gone)" in result.stdout
+    assert "beta\taccess_checked" in result.stdout and "[未承認] Weights" in result.stdout
+    only = run(BOOTSTRAP, launch_env, "--status", "beta")
+    assert "alpha" not in only.stdout and "beta" in only.stdout
+    launch_env["RUNNING_CONTAINERS"] = "paper-reproduce-alpha"
+    live = run(BOOTSTRAP, launch_env, "--status", "alpha")
+    assert "container gone" not in live.stdout
+
+
+@pytest.mark.parametrize("branch", ["headless", "exec"])
+def test_entrypoint_unattended_branches(launch_env, tmp_path, branch) -> None:
+    if branch == "exec":
+        result = run(ENTRYPOINT, launch_env, "exec", "claude", "--version")
+        assert result.returncode == 0, result.stderr
+        assert calls(launch_env, "claude") == [["--version"]]
+    else:
+        # The real runner lives under /paper-reproduce-skills; only check the dispatch text.
+        text = ENTRYPOINT.read_text()
+        assert 'exec bash /paper-reproduce-skills/scripts/headless_run.sh "$@"' in text

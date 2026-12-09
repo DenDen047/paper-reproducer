@@ -26,7 +26,7 @@ jobs:
           CODEX_BINARY: codex
         run: pytest -q tests/
       - name: Check shell syntax
-        run: bash -n bootstrap.sh paper-reproduce-skills/entrypoint.sh
+        run: bash -n bootstrap.sh paper-reproduce-skills/entrypoint.sh paper-reproduce-skills/scripts/headless_run.sh paper-reproduce-skills/scripts/check_access.sh
 
   validate-plugin:
     name: Validate Plugin Structure

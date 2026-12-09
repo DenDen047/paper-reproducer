@@ -166,6 +166,24 @@
           }
         }
       }
+    },
+
+    "access_requirements": {
+      "type": "array",
+      "description": "人の申請・登録が要る重み・データ (repo-analyzer Step 7.8)。Phase 1 の最後に scripts/check_access.sh が確かめ、reports/access.{json,md} にする。手動資産は manual_assets[] に書き、ここには重ねない。",
+      "items": {
+        "type": "object",
+        "required": ["name", "kind", "needed_for"],
+        "properties": {
+          "name":         { "type": "string", "minLength": 1 },
+          "kind":         { "enum": ["hf_gated", "registration", "request_form", "gdrive_quota", "other"] },
+          "url":          { "type": ["string", "null"] },
+          "hf_repo":      { "type": ["string", "null"], "pattern": "^[^/\\s]+/[^/\\s]+$" },
+          "hf_repo_type": { "enum": ["model", "dataset", "space", null] },
+          "needed_for":   { "enum": ["inference", "custom", "claims"] },
+          "how_to":       { "type": ["string", "null"] }
+        }
+      }
     }
   },
 

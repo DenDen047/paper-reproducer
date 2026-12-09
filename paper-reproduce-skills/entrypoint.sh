@@ -27,6 +27,21 @@ if [[ "${1:-}" == "serve" ]]; then
   exec bash /paper-reproduce-skills/scripts/serve.sh "$@"
 fi
 
+# 無人実行: bootstrap.sh --headless / --check-access が CMD 先頭に "headless" を渡す。
+# reimplement を -p モード (codex は exec) で最後まで走らせる (scripts/headless_run.sh)。
+if [[ "${1:-}" == "headless" ]]; then
+  shift
+  exec bash /paper-reproduce-skills/scripts/headless_run.sh "$@"
+fi
+
+# 任意コマンド: bootstrap.sh --exec <repo> -- <cmd> が CMD 先頭に "exec" を渡す。
+# 再現と同じイメージ・マウントで、手持ちのデータの推論などを流すため。
+if [[ "${1:-}" == "exec" ]]; then
+  shift
+  [[ $# -gt 0 ]] || { echo "[entrypoint] exec needs a command" >&2; exit 2; }
+  exec "$@"
+fi
+
 # モデル/effort は bootstrap.sh が docker run の CMD 引数 (--model / --effort) として
 # 渡し、下の "$@" が claude に転送する (既定: opus[1m] × xhigh。opus[1m] は 1M context
 # の最新 Opus エイリアスで、現在は Claude Opus 4.8 に解決される)。CLI 引数は mount

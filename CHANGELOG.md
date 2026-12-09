@@ -5,6 +5,18 @@
 
 ## [Unreleased]
 
+### Added — 無人実行・申請の事前確認・手持ちのデータでの試用
+
+- `--headless`: reimplement を `claude -p` (Codex は `codex exec`) で裏のコンテナに走らせ、すぐ戻る (`scripts/headless_run.sh`)。状態は `$WORKSPACE_DIR/.runs/<repo>/status.json` に書き、`--status` で一覧する。レポートができる前にターンが終わったら同じセッションを再開し (`PAPER_REPRODUCER_MAX_RESUMES`、既定 5)、利用上限は `rate_limit_event` の解除時刻まで待って再開する。ログイン切れは開始前と実行中に検出し、`needs_login` で止まる。バッチでも使え、その場合は tmux に attach しない。
+- `--check-access` / `--wait-access`: repo-analyzer が人の申請・登録が要る重みとデータを `analysis.json.access_requirements[]` (Step 7.8、schema 追加) に書き、Phase 1 の最後に `scripts/check_access.sh` が確かめて `reports/access.{json,md}` にする。Hugging Face の申請制 repo は手元のトークンで実際に取れるかまで見る。`--check-access` は解析だけで止まって一覧を出し、`--wait-access` は申請が通るまで GPU を使わずに待ってから続きを走らせる。未承認の項目は `next_actions` にも入る。
+- `--samples <dir>` (`PAPER_REPRODUCER_SAMPLES`): 手持ちのデータを `/samples` に読み取り専用でマウントし、reimplement Phase 3 Step 3d が論文既定の実行の後に、入力の種類が合うものへ学習済みモデルを当てる (`_always.txt` の件は必ず含める)。結果は `metadata.source="custom"` のサンプルとしてレポートに載り、生の出力は `custom_outputs/` (gitignore) に残る。黙った失敗 (出力なし、CPU で動いた、別方式への切り替え) は失敗として記録する。
+- `--exec <repo> -- <cmd...>`: 再現済み repo で、同じイメージ・マウント (HF キャッシュ、pixi キャッシュ、手動資産、`/samples`、GPU) のままコマンドを流す。
+
+### Changed
+
+- イメージに入れたスキル・scripts のチェックサムをラベル (`paper-reproducer.skills-hash`) に持たせ、変わっていれば自動で再ビルドする。これまではスキルを直しても `--rebuild` を付けるまでコンテナに届かなかった。
+- reimplement Phase 0 は、`reports/attempts.tsv` が既にあれば上書きせず前回の続きから始める (無人実行の再起動で試行ログを消さないため)。
+
 ### Added
 
 - `--agent codex` / `PAPER_REPRODUCER_AGENT=codex` で Codex CLI を単一・tmux バッチの両方から起動。既定は Claude Code のまま。

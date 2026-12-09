@@ -37,6 +37,17 @@ REPOS_FILE=""
 URLS=()
 LIST_ASSETS=0
 SERVE_MODE=0
+# 無人実行 (--headless): 確認画面を介さず reimplement を最後まで走らせ、状態を
+# $WORKSPACE_DIR/.runs/<repo>/status.json に書く (scripts/headless_run.sh)。
+HEADLESS=0
+HEADLESS_MODE=run
+WAIT_ACCESS=0
+STATUS_MODE=0
+EXEC_REPO=""
+EXEC_CMD=()
+# 手持ちのデータの置き場。指定すると /samples に読み取り専用でマウントし、
+# reimplement Phase 3 Step 3d がそこから入力を選んで学習済みモデルを試す。
+SAMPLES_DIR="${PAPER_REPRODUCER_SAMPLES:-}"
 REPORT_LANG="${REPORT_LANG:-ja}"
 # 再現レベル: inference (既定) = 推論再現まで / full = 学習 + claim 定量評価まで。
 # claim の抽出・表示はどちらでも行うが、時間のかかる training / eval は full のみ。
@@ -77,6 +88,21 @@ Options:
                      WORKSPACE_DIR. Ports: report 8000, WebUI 7860 (host side,
                      auto-incremented when busy)
   --list-assets      Show manual-asset registry status (license-gated models) and exit
+  --headless         Run unattended in a detached container: no prompts, resumes
+                     the session when a turn ends early, waits out usage limits,
+                     stops with state needs_login when the CLI is logged out.
+                     Progress: --status, or WORKSPACE_DIR/.runs/<repo>/status.json
+  --check-access     Analyze the repo (Phase 1 only) and list the weights/data that
+                     need a human request or registration (reports/access.md)
+  --wait-access      Like --headless, but first check access and wait until
+                     gated Hugging Face repos are granted before using the GPU
+  --samples <dir>    Your own input data, mounted read-only at /samples. After
+                     the paper-default run, the trained model is run on matching
+                     samples (qualitative check). Default: PAPER_REPRODUCER_SAMPLES
+  --status [repo]    Show unattended runs (all, or one repo) and exit
+  --exec <repo> -- <cmd...>
+                     Run a command in the reproduced repo with the same image
+                     and mounts (e.g. tools/infer_one.py on new inputs)
   -h, --help         Show this help
 
 Environment:
@@ -92,6 +118,11 @@ Environment:
   REPRODUCE_MODEL       Claude model inside the container (default: opus[1m],
                         currently resolves to Claude Opus 4.8)
   REPRODUCE_EFFORT      Reasoning effort: low|medium|high|xhigh|max (default: xhigh)
+  PAPER_REPRODUCER_SAMPLES  Same as --samples
+  PAPER_REPRODUCER_MAX_RESUMES  Headless: resumes after an early stop (default: 5)
+  PAPER_REPRODUCER_MAX_LIMIT_WAITS  Headless: usage-limit waits (default: 12)
+  ACCESS_POLL_S / ACCESS_WAIT_MAX_S  --wait-access: poll interval / max wait in
+                        seconds (default: 300 / 259200 = 3 days)
   WEBUI_PORT            Host port for the inference WebUI (default: 7860)
   REPORT_PORT           Host port for the report server (default: 8000)
   BIND_ADDR             Host bind address for published ports (default: 127.0.0.1;
@@ -103,6 +134,10 @@ Examples:
   ./bootstrap.sh url1.git url2.git url3.git
   ./bootstrap.sh --repos repos.txt
   ./bootstrap.sh --serve some-paper        # serve report + WebUI, no Claude Code
+  ./bootstrap.sh --check-access https://github.com/user/repo.git
+  ./bootstrap.sh --wait-access --samples ~/samples https://github.com/user/repo.git
+  ./bootstrap.sh --status
+  ./bootstrap.sh --exec repo -- pixi run python tools/infer_one.py --input /samples/a.jpg
 EOF
 }
 
@@ -132,15 +167,39 @@ while [[ $# -gt 0 ]]; do
       REPORT_LANG="${1#*=}"; shift ;;
     --serve) SERVE_MODE=1; shift ;;
     --list-assets) LIST_ASSETS=1; shift ;;
+    --headless) HEADLESS=1; shift ;;
+    --check-access) HEADLESS=1; HEADLESS_MODE=check-access; shift ;;
+    --wait-access)  HEADLESS=1; WAIT_ACCESS=1; shift ;;
+    --samples)
+      [[ $# -ge 2 ]] || die "--samples requires a directory"
+      SAMPLES_DIR="$2"; shift 2 ;;
+    --samples=*)
+      SAMPLES_DIR="${1#*=}"; shift ;;
+    --status) STATUS_MODE=1; shift ;;
+    --exec)
+      [[ $# -ge 2 ]] || die "--exec requires a repo name"
+      EXEC_REPO="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
     -*) die "unknown option: $1 (see --help)" ;;
     *) URLS+=("$1"); shift ;;
   esac
 done
-while [[ $# -gt 0 ]]; do
-  URLS+=("$1"); shift
-done
+if [[ -n "$EXEC_REPO" ]]; then
+  EXEC_CMD=("$@")
+  [[ ${#EXEC_CMD[@]} -gt 0 ]] || die "--exec needs a command after --  (e.g. --exec repo -- pixi run python tools/infer_one.py ...)"
+  [[ ${#URLS[@]} -eq 0 ]] || die "--exec takes a repo name, not URLs"
+else
+  while [[ $# -gt 0 ]]; do
+    URLS+=("$1"); shift
+  done
+fi
+if [[ "$HEADLESS" == "1" && "$SERVE_MODE" == "1" ]]; then
+  die "--serve cannot be combined with --headless / --check-access / --wait-access"
+fi
+if [[ "$HEADLESS_MODE" == "check-access" && "$WAIT_ACCESS" == "1" ]]; then
+  die "use either --check-access (list and stop) or --wait-access (list, wait, then run)"
+fi
 
 case "$AGENT" in
   claude) AGENT_NAME="Claude Code"; SKILL_COMMAND='/reimplement' ;;
@@ -173,7 +232,43 @@ if [[ "$LIST_ASSETS" == "1" ]]; then
   exit 0
 fi
 
-if [[ ${#URLS[@]} -eq 0 ]]; then
+# --status: 無人実行の状態を一覧して終了 (URL 不要。repo 名を渡すとその repo だけ)
+if [[ "$STATUS_MODE" == "1" ]]; then
+  command -v python3 >/dev/null 2>&1 || die "python3 not found on PATH (required for --status)"
+  RUNNING_CONTAINERS="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+  python3 - "$WORKSPACE_DIR/.runs" "$RUNNING_CONTAINERS" ${URLS[@]+"${URLS[@]}"} <<'PY'
+import json, pathlib, sys
+runs, running, wanted = pathlib.Path(sys.argv[1]), set(sys.argv[2].split()), sys.argv[3:]
+wanted = {pathlib.Path(w.rstrip("/")).name.removesuffix(".git") for w in wanted}
+files = sorted(runs.glob("*/status.json")) if runs.is_dir() else []
+rows = []
+for f in files:
+    if wanted and f.parent.name not in wanted:
+        continue
+    try:
+        st = json.loads(f.read_text())
+    except (OSError, json.JSONDecodeError):
+        continue
+    state = st.get("state", "?")
+    live = {"preflight", "running", "resuming", "waiting_usage_limit", "waiting_access"}
+    name = "paper-reproduce-" + st.get("repo", f.parent.name)
+    if state in live and not any(n == name or n.startswith(name) for n in running):
+        state += " (container gone)"
+    rows.append((st.get("repo", f.parent.name), state, st.get("report_status") or "-",
+                 st.get("updated_at", "-"), st.get("message", "")))
+if not rows:
+    print(f"no unattended runs under {runs}")
+    sys.exit(0)
+for repo, state, report, updated, message in rows:
+    print(f"{repo}\t{state}\treport={report}\t{updated}\n    {message}")
+    access = runs.parent / repo / "reports" / "access.md"
+    if state.startswith(("access_checked", "waiting_access")) and access.is_file():
+        print("    " + access.read_text().replace("\n", "\n    ").rstrip())
+PY
+  exit 0
+fi
+
+if [[ ${#URLS[@]} -eq 0 && -z "$EXEC_REPO" ]]; then
   usage >&2
   exit 2
 fi
@@ -467,6 +562,37 @@ if [[ -f "$MANUAL_ASSETS_SCRIPT" ]]; then
     | while IFS= read -r _line; do log "$_line"; done || true
 fi
 
+# --- 手持ちのデータ (/samples, 読み取り専用) ---
+# reimplement Phase 3 Step 3d が、論文既定の実行の後にここから入力を選んで試す。
+# gocryptfs など FUSE 上のディレクトリは Docker (root) から bind-mount できないので、
+# 起動前に分かりやすく止める。
+SAMPLES_MOUNT=()
+if [[ -n "$SAMPLES_DIR" ]]; then
+  [[ -d "$SAMPLES_DIR" ]] || die "samples directory not found: $SAMPLES_DIR"
+  SAMPLES_DIR="$(cd "$SAMPLES_DIR" && pwd)"
+  if command -v findmnt >/dev/null 2>&1; then
+    _samples_fstype="$(findmnt -no FSTYPE --target "$SAMPLES_DIR" 2>/dev/null || true)"
+    if [[ "$_samples_fstype" == fuse* ]]; then
+      die "samples directory is on $_samples_fstype, which Docker cannot mount; copy it to a non-encrypted path (e.g. under $WORKSPACE_DIR/..)"
+    fi
+  fi
+  SAMPLES_MOUNT=(-v "$SAMPLES_DIR:/samples:ro" -e "SAMPLES_DIR=/samples")
+  log "mounting samples: $SAMPLES_DIR → /samples (read-only)"
+fi
+
+# --- 無人実行の設定 (scripts/headless_run.sh が読む) ---
+HEADLESS_ENV=()
+if [[ "$HEADLESS" == "1" ]]; then
+  HEADLESS_ENV=(-e "HEADLESS_MODE=$HEADLESS_MODE" -e "WAIT_ACCESS=$WAIT_ACCESS")
+  for _var in PAPER_REPRODUCER_MAX_RESUMES PAPER_REPRODUCER_MAX_LIMIT_WAITS \
+              PAPER_REPRODUCER_LIMIT_WAIT_S ACCESS_POLL_S ACCESS_WAIT_MAX_S; do
+    if [[ -n "${!_var:-}" ]]; then HEADLESS_ENV+=(-e "$_var"); fi
+  done
+fi
+container_name() {  # Docker のコンテナ名に使える文字だけにする
+  printf 'paper-reproduce-%s' "$1" | LC_ALL=C tr -c 'a-zA-Z0-9_.-' '-'
+}
+
 # --- コンテナ内 claude への CLI 引数 (single / batch 共通) ---
 # image 名の後ろに置くと docker の CMD になり、entrypoint.sh の "$@" が claude に
 # 転送する。CLI 引数は mount された settings.json の model 設定より優先される。
@@ -576,6 +702,29 @@ if [[ "$SERVE_MODE" == "1" ]]; then
     serve
 fi
 
+if [[ -n "$EXEC_REPO" ]]; then
+  # ---------- exec モード ----------
+  # 再現済み repo で任意のコマンドを、再現と同じイメージ・マウント (HF キャッシュ、
+  # pixi キャッシュ、手動資産、/samples、GPU) で流す。エージェントは起動しない。
+  REPO_NAME="$(basename "${EXEC_REPO%/}" .git)"
+  [[ -d "$WORKSPACE_DIR/$REPO_NAME" ]] || die "no such repo under $WORKSPACE_DIR: $REPO_NAME"
+  TTY_FLAGS=(-i)
+  [[ -t 0 && -t 1 ]] && TTY_FLAGS=(-it)
+  exec docker run --rm "${TTY_FLAGS[@]}" --init \
+    -v "$WORKSPACE_DIR:/workspaces" \
+    "${TERM_ENV[@]}" \
+    ${HF_TOKEN_FLAGS[@]+"${HF_TOKEN_FLAGS[@]}"} \
+    ${HF_CACHE_MOUNT[@]+"${HF_CACHE_MOUNT[@]}"} \
+    ${MANUAL_ASSETS_MOUNT[@]+"${MANUAL_ASSETS_MOUNT[@]}"} \
+    ${SAMPLES_MOUNT[@]+"${SAMPLES_MOUNT[@]}"} \
+    -v "$PIXI_CACHE_VOLUME:/home/claude/.cache/rattler" \
+    -w "/workspaces/$REPO_NAME" \
+    --shm-size=8g \
+    ${GPU_FLAGS[@]+"${GPU_FLAGS[@]}"} \
+    "$IMAGE_NAME" \
+    exec "${EXEC_CMD[@]}"
+fi
+
 if [[ ${#URLS[@]} -eq 1 ]]; then
   # ---------- 単一モード ----------
   REPO_NAME="$(clone_one "${URLS[0]}")"
@@ -583,34 +732,60 @@ if [[ ${#URLS[@]} -eq 1 ]]; then
   pick_free_port "$WEBUI_PORT";  WEBUI_HOST_PORT="$PICKED_PORT"
   pick_free_port "$REPORT_PORT"; REPORT_HOST_PORT="$PICKED_PORT"
 
+  # --init: コンテナの PID 1 (claude) は孤児プロセスを回収しないため、終了した学習が
+  # ゾンビとして残り、kill -0 による待機が永遠に終わらなくなる。tini に回収させる。
+  RUN_ARGS=(--rm --init
+    -v "$WORKSPACE_DIR:/workspaces"
+    "${AGENT_MOUNTS[@]}"
+    "${AGENT_ENV[@]}"
+    ${SYMLINK_MOUNTS[@]+"${SYMLINK_MOUNTS[@]}"}
+    "${TERM_ENV[@]}"
+    ${GH_TOKEN_FLAGS[@]+"${GH_TOKEN_FLAGS[@]}"}
+    ${HF_TOKEN_FLAGS[@]+"${HF_TOKEN_FLAGS[@]}"}
+    ${HF_CACHE_MOUNT[@]+"${HF_CACHE_MOUNT[@]}"}
+    ${MANUAL_ASSETS_MOUNT[@]+"${MANUAL_ASSETS_MOUNT[@]}"}
+    ${MANUAL_ASSETS_ENV[@]+"${MANUAL_ASSETS_ENV[@]}"}
+    ${SAMPLES_MOUNT[@]+"${SAMPLES_MOUNT[@]}"}
+    ${HEADLESS_ENV[@]+"${HEADLESS_ENV[@]}"}
+    -e "REPORT_LANG=$REPORT_LANG"
+    -e "REPRODUCE_LEVEL=$REPRODUCE_LEVEL"
+    -p "${BIND_ADDR}:${WEBUI_HOST_PORT}:7860"
+    -p "${BIND_ADDR}:${REPORT_HOST_PORT}:8000"
+    -e "WEBUI_HOST_PORT=${WEBUI_HOST_PORT}"
+    -e "REPORT_HOST_PORT=${REPORT_HOST_PORT}"
+    -v "$PIXI_CACHE_VOLUME:/home/claude/.cache/rattler"
+    -w "/workspaces/$REPO_NAME"
+    --shm-size=8g
+    ${GPU_FLAGS[@]+"${GPU_FLAGS[@]}"})
+
+  if [[ "$HEADLESS" == "1" ]]; then
+    # 無人実行: detach して起動し、すぐ戻る。状態は status.json と --status で見る。
+    CONTAINER="$(container_name "$REPO_NAME")"
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$CONTAINER"; then
+      die "$CONTAINER is already running (see: ./bootstrap.sh --status $REPO_NAME)"
+    fi
+    RUN_DIR_HOST="$WORKSPACE_DIR/.runs/$REPO_NAME"
+    docker run -d --name "$CONTAINER" "${RUN_ARGS[@]}" \
+      "$IMAGE_NAME" headless ${AGENT_ARGS[@]+"${AGENT_ARGS[@]}"} >/dev/null \
+      || die "docker run failed"
+    log "started $CONTAINER (mode: $HEADLESS_MODE, wait-access: $WAIT_ACCESS)"
+    log "status:  ./bootstrap.sh --status $REPO_NAME   ($RUN_DIR_HOST/status.json)"
+    log "logs:    docker logs -f $CONTAINER   (agent output: $RUN_DIR_HOST/agent-*.jsonl)"
+    log "stop:    docker stop $CONTAINER"
+    if [[ "$HEADLESS_MODE" == "check-access" && -t 1 ]]; then
+      # 申請の一覧は待って見たいことが多いので、端末なら終わるまで追う (Ctrl+C で追うのをやめるだけ)
+      log "following until the access list is ready (Ctrl+C stops following, not the run)"
+      docker logs -f "$CONTAINER" 2>&1 || true
+    fi
+    exit 0
+  fi
+
   log "starting interactive container at /workspaces/$REPO_NAME"
   log "inside $AGENT_NAME, run: $SKILL_COMMAND"
   log "after /reimplement: report http://localhost:${REPORT_HOST_PORT}/report.html | webui http://localhost:${WEBUI_HOST_PORT}/"
   tunnel_hint "$WEBUI_HOST_PORT" "$REPORT_HOST_PORT"
 
-  # --init: コンテナの PID 1 (claude) は孤児プロセスを回収しないため、終了した学習が
-  # ゾンビとして残り、kill -0 による待機が永遠に終わらなくなる。tini に回収させる。
-  exec docker run --rm -it --init \
-    -v "$WORKSPACE_DIR:/workspaces" \
-    "${AGENT_MOUNTS[@]}" \
-    "${AGENT_ENV[@]}" \
-    ${SYMLINK_MOUNTS[@]+"${SYMLINK_MOUNTS[@]}"} \
-    "${TERM_ENV[@]}" \
-    ${GH_TOKEN_FLAGS[@]+"${GH_TOKEN_FLAGS[@]}"} \
-    ${HF_TOKEN_FLAGS[@]+"${HF_TOKEN_FLAGS[@]}"} \
-    ${HF_CACHE_MOUNT[@]+"${HF_CACHE_MOUNT[@]}"} \
-    ${MANUAL_ASSETS_MOUNT[@]+"${MANUAL_ASSETS_MOUNT[@]}"} \
-    ${MANUAL_ASSETS_ENV[@]+"${MANUAL_ASSETS_ENV[@]}"} \
-    -e "REPORT_LANG=$REPORT_LANG" \
-    -e "REPRODUCE_LEVEL=$REPRODUCE_LEVEL" \
-    -p "${BIND_ADDR}:${WEBUI_HOST_PORT}:7860" \
-    -p "${BIND_ADDR}:${REPORT_HOST_PORT}:8000" \
-    -e "WEBUI_HOST_PORT=${WEBUI_HOST_PORT}" \
-    -e "REPORT_HOST_PORT=${REPORT_HOST_PORT}" \
-    -v "$PIXI_CACHE_VOLUME:/home/claude/.cache/rattler" \
-    -w "/workspaces/$REPO_NAME" \
-    --shm-size=8g \
-    ${GPU_FLAGS[@]+"${GPU_FLAGS[@]}"} \
+  exec docker run -it "${RUN_ARGS[@]}" \
     "$IMAGE_NAME" \
     ${AGENT_ARGS[@]+"${AGENT_ARGS[@]}"}
 fi
@@ -666,7 +841,16 @@ write_batch_script() {
   local webui_host_port="${WEBUI_HOST_PORTS[idx]}"
   local report_host_port="${REPORT_HOST_PORTS[idx]}"
 
-  local cmd=(${prefix[@]+"${prefix[@]}"} docker run --rm -it --init
+  # 無人実行では端末を割り当てず、コンテナ名を付け、CMD 先頭に headless を渡す。
+  # docker run は前景で走らせたままにする (flock が GPU スロットを握り続けるため)。
+  local mode_args=(-it)
+  local agent_cmd=()
+  if [[ "$HEADLESS" == "1" ]]; then
+    mode_args=(--name "$(container_name "$name")")
+    agent_cmd=(headless)
+  fi
+
+  local cmd=(${prefix[@]+"${prefix[@]}"} docker run --rm "${mode_args[@]}" --init
     -p "${BIND_ADDR}:${webui_host_port}:7860"
     -p "${BIND_ADDR}:${report_host_port}:8000"
     -e "WEBUI_HOST_PORT=${webui_host_port}"
@@ -681,6 +865,8 @@ write_batch_script() {
     ${HF_CACHE_MOUNT[@]+"${HF_CACHE_MOUNT[@]}"}
     ${MANUAL_ASSETS_MOUNT[@]+"${MANUAL_ASSETS_MOUNT[@]}"}
     ${MANUAL_ASSETS_ENV[@]+"${MANUAL_ASSETS_ENV[@]}"}
+    ${SAMPLES_MOUNT[@]+"${SAMPLES_MOUNT[@]}"}
+    ${HEADLESS_ENV[@]+"${HEADLESS_ENV[@]}"}
     -e "REPORT_LANG=$REPORT_LANG"
     -e "REPRODUCE_LEVEL=$REPRODUCE_LEVEL"
     -v "$PIXI_CACHE_VOLUME:/home/claude/.cache/rattler"
@@ -688,6 +874,7 @@ write_batch_script() {
     --shm-size=8g
     ${gpu_args[@]+"${gpu_args[@]}"}
     "$IMAGE_NAME"
+    ${agent_cmd[@]+"${agent_cmd[@]}"}
     ${AGENT_ARGS[@]+"${AGENT_ARGS[@]}"})
 
   {
@@ -711,6 +898,12 @@ for i in $(seq 1 $(( ${#REPO_NAMES[@]} - 1 ))); do
 done
 
 log "launched ${#REPO_NAMES[@]} containers in tmux session: $SESSION_NAME"
+if [[ "$HEADLESS" == "1" ]]; then
+  # 無人実行では attach しない。各ジョブは GPU ごとの flock で順番に走る。
+  log "unattended (mode: $HEADLESS_MODE, wait-access: $WAIT_ACCESS); status: ./bootstrap.sh --status"
+  log "watch a window: tmux attach -t $SESSION_NAME"
+  exit 0
+fi
 log "inside each $AGENT_NAME, run: $SKILL_COMMAND"
 log "tmux cheat sheet:"
 log "  Ctrl+b → n  next window"

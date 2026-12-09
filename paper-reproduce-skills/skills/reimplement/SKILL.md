@@ -28,14 +28,26 @@ Docker 内の `/paper-reproduce-skills` をスキル・scripts・schemas・templ
 
 `ScheduleWakeup` が無い場合は以下の待機手順を使う。claim の判定は両クライアントとも同梱の `scripts/check_claims.py` に委ねる。
 
+## 無人実行 (`PAPER_REPRODUCER_HEADLESS=1`)
+
+`bootstrap.sh --headless` / `--check-access` / `--wait-access` では、`scripts/headless_run.sh` がこのスキルを `claude -p` (Codex は `codex exec`) で起動する。この形ではターンを終えた時点でプロセスが終わるので、次を守る:
+
+- **待つためにターンを終えない**。`ScheduleWakeup` や、ターンを終えて通知を待つ道具は使わない。長い処理は background で起動して PID とログを `reports/` に保存し、Bash で `sleep` を挟みながら確認を繰り返す (1 回の Bash 呼び出しは 9 分以内)。最終メッセージは Phase 4 を終えた後にだけ出す。
+- 途中でターンが終わると runner が同じセッションを再開する (「Continue the ... run」で始まるプロンプト)。そのときは `reports/attempts.tsv`、`git log`、保存した PID を見て、終わった Phase をやり直さず、走っている処理を二重に起動しない。
+- **`REIMPLEMENT_STOP_AFTER=phase1`** が設定されていれば、Phase 0 と Phase 1 (Exit Gate と申請一覧の作成まで) を終えたところで止まり、`reports/access.md` の中身を最終メッセージとして出す。Phase 2 以降には進まない。後で「Access requests are now granted」で始まるプロンプトで再開されたら、`reports/analysis.json` を作り直さずに Phase 2 から続ける。
+
+## 手持ちのデータ (`$SAMPLES_DIR`)
+
+`bootstrap.sh --samples <dir>` (または `PAPER_REPRODUCER_SAMPLES`) を指定すると、手持ちのデータが `/samples` に読み取り専用でマウントされ、`SAMPLES_DIR=/samples` が渡される。このときは Phase 3 Step 3d で、学習済みモデルを手持ちのデータに当てて定性的に確かめる。試用の目的は「論文の数値の再現」ではなく「手持ちのデータでどれくらいの結果になるかを目で見ること」なので、`REPRODUCE_LEVEL=inference` のままベンチマークのデータは取らない。
+
 ## Phase 契約一覧 (compact reference)
 
 | Phase | 主役 SKILL | 出力 | Exit Gate |
 |---|---|---|---|
 | 0 Init | (orchestration) | `reports/`, `attempts.tsv`, `_baseline_sha` | Pre-flight 5 項目通過 |
-| 1 解析 | `repo-analyzer` | `reports/analysis.json` | `check-jsonschema` で `schemas/analysis.schema.json` に validate |
+| 1 解析 | `repo-analyzer` | `reports/analysis.json`, `reports/access.{json,md}` | `check-jsonschema` で `schemas/analysis.schema.json` に validate + `scripts/check_access.sh` 実行 |
 | 2 環境 | `pixi-env-builder` / `dep-converter` / `cuda-dependency-resolver` | `pixi.toml` / `pixi.lock` | `pixi install` 成功 + `torch.cuda.is_available()==True` |
-| 3 推論 | `experiment-loop` (Tier) | `reports/telemetry.json`, 推論出力 (`benchmark_only` なら `tools/infer_one.py`) | デモ/推論コマンド成功 (`benchmark_only` なら数件の runner と `infer_one.py` の一致) |
+| 3 推論 | `experiment-loop` (Tier) | `reports/telemetry.json`, 推論出力 (`benchmark_only` なら `tools/infer_one.py`、`$SAMPLES_DIR` があれば手持ちのデータの出力) | デモ/推論コマンド成功 (`benchmark_only` なら数件の runner と `infer_one.py` の一致、`$SAMPLES_DIR` があれば Step 3d の試用を記録) |
 | 3.5 学習+claim 検証 (`REPRODUCE_LEVEL=full` のみ) | `experiment-loop` | `reports/training_metrics.json`, eval 出力, `reports/_claims.json` | `scripts/check_claims.py` 完了 (P0-C) |
 | 4 報告 | `usage-documenter` / `sample-embedder` / `webui-builder` / `templates/RENDERING.md` | `reports/report.{json,html}`, `reports/webui/`, アーカイブ | `check-jsonschema` で `schemas/report.schema.json` に validate |
 
@@ -73,11 +85,16 @@ git stash                                       # 未コミット退避 (あれ�
 git remote -v                                   # repo URL 検出
 git submodule status                            # submodule 確認
 mkdir -p reports
-echo -e "attempt\tcommit\tphase\taction\tintent\tresult\terror_tier\terror_summary\tduration_s" > reports/attempts.tsv
-echo -e "reports/attempts.tsv\nreports/_baseline_sha" >> .gitignore
-git rev-parse HEAD > reports/_baseline_sha      # 既存リポの古い commit を duration 計算で誤って起点にしないため
+# 再開 (無人実行の再起動など) で既存の試行ログと起点を消さない
+if [ ! -f reports/attempts.tsv ]; then
+  echo -e "attempt\tcommit\tphase\taction\tintent\tresult\terror_tier\terror_summary\tduration_s" > reports/attempts.tsv
+  echo -e "reports/attempts.tsv\nreports/_baseline_sha\ncustom_outputs/" >> .gitignore
+  git rev-parse HEAD > reports/_baseline_sha    # 既存リポの古い commit を duration 計算で誤って起点にしないため
+fi
 ls                                              # 依存ファイル一覧 (Phase 1 事前情報)
 ```
+
+`reports/attempts.tsv` が既にあれば、前回の続きである。`reports/analysis.json` が `schemas/analysis.schema.json` を通るなら Phase 1 は作り直さず、`attempts.tsv` と `git log` から終わった Phase を見て、その次から始める。
 
 ### Pre-flight ガード (Phase 1 進入前に必ず通過、Tier 0 で修正)
 
@@ -119,6 +136,16 @@ check-jsonschema --schemafile /paper-reproduce-skills/schemas/analysis.schema.js
 ```
 
 失敗時は `experiment-loop` の `Tier 2-config` (= analysis.json shape を修正して再生成) として処理し、Phase 2 に進ませない。
+
+### 申請一覧の作成 (Phase 1 の最後に MUST)
+
+GPU を使う前に、人が申請や登録をしないと取れない重み・データを洗い出す。`analysis.json.access_requirements[]` (repo-analyzer Step 7.8) と `manual_assets[]` を、決定論的スクリプトが確かめる:
+
+```bash
+bash /paper-reproduce-skills/scripts/check_access.sh   # reports/access.json と reports/access.md を書く
+```
+
+Hugging Face の申請制 repo は、手元のトークンで実際にファイルを取れるかまで確かめる (`granted` / `not_granted` / `not_found`)。手動資産は `/manual-assets` にあるか (`present` / `missing`)、確かめようのない登録フォームなどは `manual_check` になる。終了コード 10 (inference / custom に要るものが未承認) でも止まらずに Phase 2 へ進む (NEVER STOP。申請待ちは `--wait-access` の runner が受け持つ)。`not_granted` / `missing` / `manual_check` の項目は Phase 4 Step 1.7 で `next_actions` に入れる。`REIMPLEMENT_STOP_AFTER=phase1` ならここで止まる (「無人実行」節)。
 
 このゲートで防ぐもの:
 - `feasibility.blockers` の string ↔ object ドリフト
@@ -243,7 +270,7 @@ attempt loop 開始前に必ず実施し、**物理的成果物として `report
 
 | 結果 | 次の動作 |
 |---|---|
-| **success** | Phase 4 へ (`reproduction_mode=inference_only`) または Phase 3.5 へ (`train_*`)。`entrypoint_kind=benchmark_only` なら先に Step 3c |
+| **success** | Phase 4 へ (`reproduction_mode=inference_only`) または Phase 3.5 へ (`train_*`)。`entrypoint_kind=benchmark_only` なら先に Step 3c、`$SAMPLES_DIR` があれば続けて Step 3d |
 | **OOM (Tier 2-hardware)** | OOM ladder。各 ladder step の `intent` に「OOM で {param} を半減 (Step N)」のような **物理理由** を明記。`"to save time"` / `"for quick smoke"` / `"短時間で動作確認"` は禁止 (= Tier 0 違反) |
 | **コード修正で直る (Tier 1 / 2-config)** | 修正後、**再度 paper-default の全値で実行**。reduced-param で「とりあえず動かす」は **MUST NOT** |
 
@@ -265,6 +292,17 @@ attempt loop 開始前に必ず実施し、**物理的成果物として `report
 3. 2〜3 件の入出力を `reports/samples/` に残す (sample-embedder)。使い方 (コマンド例と入力の形) は usage-documenter で `report.json` の usage に載せる。人が手持ちのデータで試すときの入口がこのプログラムになる。
 
 **MUST NOT**: 一問一答のために、データセット形式のフォルダを 1 件ぶん作って runner を回すだけで済ませる (入力の形が手持ちのデータに合わず、使い回せない)。
+
+### Step 3d: 手持ちのデータでの試用 (`$SAMPLES_DIR` があるときに MUST)
+
+Step 3b の paper-default attempt (と必要なら Step 3c) が success になった後に行う。`$SAMPLES_DIR` が空か未設定なら skip し、`attempts.tsv` には何も書かない。
+
+1. **入口を決める**。`benchmark_only` なら Step 3c の `tools/infer_one.py`。`single_input` で、デモや推論スクリプトが任意の入力パスを受け取れるならそれを使う。決め打ちの例のパスしか読まない、またはデータセット形式のフォルダを要求するなら、Step 3c と同じ規則 (repo の関数を import し、paper-default の引数のまま、出力は機械が読める形と可視化) で `tools/infer_one.py` を作って commit する。
+2. **入力を選ぶ**。`ls -R $SAMPLES_DIR` (大きければ 2 階層まで) と、あれば `$SAMPLES_DIR/README*` を読み、手法の入力の種類 (1 枚の画像、動画、多視点画像、ステレオ対、点群、人物の動画など) に合うものを選ぶ。合うものから最大 `${SAMPLES_MAX:-5}` 件を、種類の違うもの (被写体・場面) が混ざるように選ぶ。`$SAMPLES_DIR/_always.txt` に書かれたパス (1 行 1 件、`$SAMPLES_DIR` からの相対) は、入力の種類が合えば件数に関係なく必ず含める。合うものが 1 件も無ければ、その旨を `attempts.tsv` (`result=failed`、`intent` に「custom samples: no matching input」) と `next_actions` に書いて終わる。
+3. **形を合わせる**。手法が要求する形への変換 (フレームを抜き出す、1 枚の画像を短い静止動画にする、解像度の上限に合わせて縮める、カメラのパラメータの書式を変えるなど) は、元のデータを書き換えずに `custom_outputs/<sample>/input/` に作る。どの変換をしたかを記録する。論文既定の引数は変えない (P0-E。OOM のときだけ OOM ladder に従う)。
+4. **走らせる**。1 件ごとに 1 attempt とし、`attempts.tsv.intent` に「custom sample: <相対パス>」と書く。出力は `custom_outputs/<sample>/` に置く (`custom_outputs/` は `.gitignore` 済み。生の出力は大きいので git に入れない)。1 件が失敗しても残りは続ける。
+5. **黙った失敗を見逃さない**。終了コード 0 でも、期待した出力ファイルがあり空でないこと、モデルが GPU で動いたこと (Step 2.5 と同じ確かめ方)、重みが取れずに別の方式へ切り替わった旨のログ (fallback / falling back / using CPU など) が無いことを確かめる。満たさなければその attempt は `failed` とし、理由を `error_summary` に書く。
+6. **レポートに載せる**。sample-embedder (Phase 4 Step 1.6) で、各件の入力と代表的な出力を `reports/samples/` に入れ、`samples.items[]` に `metadata.source: "custom"` と `metadata.sample_path` (`$SAMPLES_DIR` からの相対) を付けて加える。`label` は「手持ちのデータ: <名前>」(en: "Your data: <name>")。入口のコマンド (`./bootstrap.sh --exec <repo> -- <cmd>` で手元から流せる形) を usage-documenter で `usage.quickstart` か `usage.advanced` に載せる。結果の見た目の所感 (うまくいった点、崩れた点) を `next_actions` ではなく各 item の `metadata.note` に 1〜2 文で書く。
 
 ---
 
@@ -404,6 +442,7 @@ pixi run python /paper-reproduce-skills/scripts/snapshot_env.py reports/environm
 - `success`: 検証済み quickstart / advanced 未検証項目 / 別入力で再生成 / ベンチマーク (典型 2-4 件)
 - `partial`: 未達 Phase 特定と指示 / `errors` 解消手順 / 軽量パラメータ (典型 3-5 件)
 - `failed`: Tier 別根本原因 / 代替アプローチ / 各 `errors[]` 修正候補 / `gpu_arch_incompatible` あれば高優先度 (典型 3-6 件)
+- **status に関係なく**: `reports/access.json` の `not_granted` / `missing` / `manual_check` の項目を 1 件ずつ入れる。`needed_for` が `inference` か `custom` なら `priority=high`、`claims` なら `medium`。`action` は申請先 (URL) と何をするか、`cost=external_data`。申請が通った後の再実行コマンド (`./bootstrap.sh --wait-access <repo_url>`) を `command` に書く
 
 **原則**:
 - 各項目は独立実行可能。前後依存が強ければ 1 項目にまとめる
@@ -725,6 +764,8 @@ OK: curl -o /workspaces/.../data/Points.zip URL &
 repo 内ツールが相対パス前提なら `(cd repo && tool args)` でサブシェルに閉じ込める。
 
 ### 長時間処理の待機と idempotency (P3-B)
+
+無人実行 (`PAPER_REPRODUCER_HEADLESS=1`) では `ScheduleWakeup` を使わず、下の「`ScheduleWakeup` が無い場合」の手順で待つ (「無人実行」節)。
 
 利用中のクライアントに `ScheduleWakeup` が実在する場合は次のパターンを使う。
 

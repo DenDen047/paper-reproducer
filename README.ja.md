@@ -181,7 +181,25 @@ flowchart TD
 
 GPU環境では、空いているGPUを `--gpus device=N` で割り当て、`flock` により1つのGPUスロットを1ジョブだけが使うようにします。
 
-各ウィンドウは対話式です。Claude Code では `/reimplement`、Codex では `$paper-reproduce:reimplement` を入力してください。
+各ウィンドウは対話式です。Claude Code では `/reimplement`、Codex では `$paper-reproduce:reimplement` を入力してください。`--headless` を付けると、全ジョブを無人で走らせます（下の節を参照）。
+
+## 無人実行
+
+`--headless` を付けると、コンテナを裏で起動してすぐ戻ります。確認画面に答えたり、端末を見張ったりする必要はありません。
+
+```bash
+./bootstrap.sh --check-access https://github.com/some-user/some-paper.git   # 先に申請が要るものは？
+./bootstrap.sh --wait-access --samples ~/samples https://github.com/some-user/some-paper.git
+./bootstrap.sh --status
+```
+
+- **進み具合**は `WORKSPACE_DIR/.runs/<repo>/status.json` に書かれます（`running`、`resuming`、`waiting_usage_limit`、`waiting_access`、`needs_login`、`done`、`failed`）。`--status` で一覧できます。
+- **途中で止まったとき**は、レポートができる前にエージェントがターンを終えると、同じセッションを再開します（`PAPER_REPRODUCER_MAX_RESUMES` 回まで、既定 5）。
+- **利用上限**に達したら、解除されるまで待ってから再開します。
+- **ログイン**は走らせる前に確かめます。切れていれば `needs_login` で止まるので、ホストでログインし直して同じコマンドをもう一度実行してください。終わった作業は残ります。
+- **申請が要るもの**: `--check-access` は解析だけを行い、`reports/access.md` を書きます。中身は、論文が使う Hugging Face の申請制 repo（手元のトークンで取れるかを確認済み）、登録フォーム、ライセンスゲート資産の一覧です。`--wait-access` は同じ確認をした後、申請が通るまで GPU を使わずに待ち、それから再現します。
+- **手持ちのデータ**: `--samples <dir>`（または `PAPER_REPRODUCER_SAMPLES`）でフォルダを `/samples` に読み取り専用でマウントします。論文既定の実行の後、入力の種類が合うものに学習済みモデルを当てます。`<dir>/_always.txt` に書いたファイルは必ず含めます。結果はレポートに「手持ちのデータ」のサンプルとして載り、生の出力は `custom_outputs/` に残ります。
+- **後から別の入力で試す**: `./bootstrap.sh --exec <repo> -- <command>` で、再現と同じイメージとマウントのまま、再現済みの repo でコマンドを流せます（例: `pixi run python tools/infer_one.py ...`）。
 
 ## ライセンスゲート資産 (SMPL, SMAL, ...)
 
@@ -209,6 +227,12 @@ GPU環境では、空いているGPUを `--gpus device=N` で割り当て、`flo
 | `--lang <code>` | レポート言語: `ja` または `en` |
 | `--serve` | 再現済み repo のレポート + 推論 WebUI を Claude Code 抜きで配信 |
 | `--list-assets` | 手動資産レジストリ（ライセンスゲートモデル）の状態を表示して終了 |
+| `--headless` | 裏のコンテナで無人実行（再開、利用上限の待機、ログインの確認） |
+| `--check-access` | 解析だけを行い、人の申請が要るものを一覧する（`reports/access.md`） |
+| `--wait-access` | 申請を確認し、申請制 repo が承認されるまで待ってから無人実行 |
+| `--samples <dir>` | 手持ちのデータを `/samples` にマウントし、学習済みモデルを試す |
+| `--status [repo]` | 無人実行の状態を表示して終了 |
+| `--exec <repo> -- <cmd...>` | 再現済み repo で、同じイメージとマウントのままコマンドを流す |
 | `-h`, `--help` | ヘルプ表示 |
 
 | 環境変数 | 役割 |
@@ -219,6 +243,10 @@ GPU環境では、空いているGPUを `--gpus device=N` で割り当て、`flo
 | `WORKSPACE_DIR` | clone先。デフォルトは `~/paper-reproduce-workspaces` |
 | `MANUAL_ASSETS_DIR` | ライセンスゲート資産(SMPL/SMAL 等)の置き場。デフォルトは `./manual-assets`(gitignore 済み) |
 | `REPORT_LANG` | `--lang` と同じ。`--lang` が優先 |
+| `PAPER_REPRODUCER_SAMPLES` | `--samples` と同じ |
+| `PAPER_REPRODUCER_MAX_RESUMES` | 無人実行で、途中で止まったときに再開する回数。既定 `5` |
+| `PAPER_REPRODUCER_MAX_LIMIT_WAITS` | 無人実行で、利用上限を待つ回数。既定 `12` |
+| `ACCESS_POLL_S` / `ACCESS_WAIT_MAX_S` | `--wait-access` の確認間隔と最大待ち時間（秒）。既定 `300` / `259200` |
 | `WEBUI_PORT` | 推論 WebUI のホスト側ポート。デフォルト `7860`（使用中なら自動インクリメント） |
 | `REPORT_PORT` | レポートサーバのホスト側ポート。デフォルト `8000`（使用中なら自動インクリメント） |
 | `BIND_ADDR` | 公開ポートの bind 先。デフォルト `127.0.0.1`（LAN 公開は `0.0.0.0`） |

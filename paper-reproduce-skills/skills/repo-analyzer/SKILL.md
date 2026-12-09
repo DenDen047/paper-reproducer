@@ -435,6 +435,35 @@ grep -niE 'is\.tue\.mpg\.de|download (the )?(SMPL|SMPL-X|MANO|FLAME|SMAL)|regist
 
 手動資産への依存が無ければ `manual_assets` は省略（空配列または未設定）。**probe・自動 DL は行わない**（ライセンス上 MUST NOT。一次アクションは Phase 3 のレジストリ実在チェック）。
 
+## Step 7.8: 人の申請・登録が要るもの (access_requirements)
+
+GPU を使う前に人が済ませるべき手続きを、`analysis.json.access_requirements[]` に**漏れなく**書く。Phase 1 の最後に `scripts/check_access.sh` がこれを読んで確かめ、`reports/access.md` (申請一覧) にする。走らせてから 403 で止まって数日待つ、という事態を最初の数十分で見つけるのが目的。
+
+### 拾うもの
+
+- Hugging Face の申請制 (gated) の repo。重み (`model_download`)、依存する別モデル (DINOv3、SAM 系、Llama 系など、コードが `from_pretrained` で取るもの)、データセットのすべて。README に書かれていなくても、コード・config に出てくる repo id を grep して拾う (`from_pretrained\(|hf_hub_download\(|snapshot_download\(|huggingface.co/`)。gated かどうかは `curl -s https://huggingface.co/api/models/<id>` の `gated` (`false` 以外なら申請制) で確かめる。データセットは `/api/datasets/<id>`
+- 登録フォーム・メールでの申請・ライセンスへの同意が要るサイト (大学のデータセット、商用ライセンスの重みなど)
+- Google Drive の共有で、取得回数の上限に当たりやすい大きなファイル (`kind=gdrive_quota`。確かめられないので一覧に出すだけ)
+- 手動資産 (SMPL 系など) は Step 7.7 の `manual_assets[]` に書けば `check_access.sh` が一緒に扱うので、ここには重ねて書かない
+
+### エントリ
+
+```json
+{
+  "name": "DINOv3 ViT-L/16",
+  "kind": "hf_gated | registration | request_form | gdrive_quota | other",
+  "url": "https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m",
+  "hf_repo": "facebook/dinov3-vitl16-pretrain-lvd1689m",
+  "hf_repo_type": "model | dataset | space | null",
+  "needed_for": "inference | custom | claims",
+  "how_to": "Accept the license on the model page with the account whose token is on the host"
+}
+```
+
+- `hf_repo` は Hugging Face のものだけに書き、それ以外は `null`。`check_access.sh` は `hf_repo` があるものだけを機械で確かめる
+- `needed_for`: 推論 (Phase 3 の paper-default attempt) に要るなら `inference`、手持ちのデータでの試用 (Step 3d) にだけ要るなら `custom`、claim の評価 (full のみ) にだけ要るなら `claims`。`inference` / `custom` で未承認のものがあると `--wait-access` は申請が通るまで待つ
+- `how_to` は人がすることを 1 文で (`$REPORT_LANG` に従う)。何も無ければ配列は空 `[]` にする (省略しない)
+
 ## Step 8: 難易度評価
 
 | 難易度 | 条件 |

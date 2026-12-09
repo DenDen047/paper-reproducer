@@ -50,6 +50,11 @@ STATE_FILE="$RUN_DIR/status.json"
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 SESSION_ID=""
 RUNS=0
+# ログファイルの通し番号。同じ repo を起動し直しても (check-access の後の本番、
+# ログインし直した後の再実行) 前回の agent-N.jsonl を上書きしないよう、続きから数える。
+LOG_INDEX="$(find "$RUN_DIR" -maxdepth 1 -name 'agent-*.jsonl' 2>/dev/null \
+  | sed -E 's/.*agent-([0-9]+)\.jsonl$/\1/' | sort -n | tail -1)"
+LOG_INDEX="${LOG_INDEX:-0}"
 RESUMES=0
 LIMIT_WAITS=0
 RUN_OUT=""
@@ -150,8 +155,9 @@ capture_session_id() {
 run_agent() {
   local prompt="$1"; shift
   RUNS=$((RUNS + 1))
-  RUN_OUT="$RUN_DIR/agent-$RUNS.jsonl"
-  RUN_ERR="$RUN_DIR/agent-$RUNS.err"
+  LOG_INDEX=$((LOG_INDEX + 1))
+  RUN_OUT="$RUN_DIR/agent-$LOG_INDEX.jsonl"
+  RUN_ERR="$RUN_DIR/agent-$LOG_INDEX.err"
   local cmd=()
   case "$AGENT" in
     claude)

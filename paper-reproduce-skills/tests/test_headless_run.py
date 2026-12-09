@@ -207,6 +207,14 @@ class TestHeadlessRunner(HeadlessTestCase):
         self.assertEqual(self.state()["state"], "failed")
         self.assertEqual(len(self.agent_calls()), 3)
 
+    def test_restart_keeps_earlier_agent_logs(self):
+        self.run_dir.mkdir(parents=True)
+        (self.run_dir / "agent-1.jsonl").write_text("earlier run\n")
+        result = self.runner(FAKE_SCENARIO="finish")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.run_dir / "agent-1.jsonl").read_text(), "earlier run\n")
+        self.assertTrue((self.run_dir / "agent-2.jsonl").exists())
+
     def test_existing_report_is_not_redone(self):
         (self.repo / "reports").mkdir()
         (self.repo / "reports" / "report.json").write_text('{"status": "partial"}')

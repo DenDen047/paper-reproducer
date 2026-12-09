@@ -486,7 +486,9 @@ if [[ ${#URLS[@]} -eq 1 ]]; then
   log "starting interactive container at /workspaces/$REPO_NAME"
   log "inside $AGENT_NAME, run: $SKILL_COMMAND"
 
-  exec docker run --rm -it \
+  # --init: コンテナの PID 1 (claude) は孤児プロセスを回収しないため、終了した学習が
+  # ゾンビとして残り、kill -0 による待機が永遠に終わらなくなる。tini に回収させる。
+  exec docker run --rm -it --init \
     -v "$WORKSPACE_DIR:/workspaces" \
     "${AGENT_MOUNTS[@]}" \
     "${AGENT_ENV[@]}" \
@@ -542,7 +544,7 @@ write_batch_script() {
     prefix=(flock -x "$LOCK_DIR/gpu-$gpu_idx.lock")
   fi
 
-  local cmd=(${prefix[@]+"${prefix[@]}"} docker run --rm -it
+  local cmd=(${prefix[@]+"${prefix[@]}"} docker run --rm -it --init
     -v "$WORKSPACE_DIR:/workspaces"
     "${AGENT_MOUNTS[@]}"
     "${AGENT_ENV[@]}"

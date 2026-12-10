@@ -105,6 +105,10 @@ printenv OPENAI_API_KEY | codex -c 'cli_auth_credentials_store="file"' login --w
 
 両 CLI とも内部の承認プロンプトを無効にし、Docker を実行境界として動作します。マウント先は書き込み可能です。Codex 用スキルは公式の[スキル検出パス](https://learn.chatgpt.com/docs/build-skills#where-to-save-skills)である `/etc/codex/skills` から読み込みます。
 
+### 手法が使う言語モデル
+
+論文の手法が LLM や VLM を API で呼ぶ場合は、Claude API で試せます。ホストの `~/.config/paper-reproducer/anthropic-api-key` (権限 600) にキーを置くか、環境変数 `METHOD_ANTHROPIC_API_KEY` を設定すると、コンテナに `METHOD_ANTHROPIC_API_KEY` として渡ります。エージェントはモデルを差し替えられる手法でこのキーを使い、エージェント自身のログインには使いません。
+
 ## 出力例
 
 各実行では、再現対象リポジトリ配下に監査しやすい記録が残ります。

@@ -40,6 +40,18 @@ Docker 内の `/paper-reproduce-skills` をスキル・scripts・schemas・templ
 
 `bootstrap.sh --samples <dir>` (または `PAPER_REPRODUCER_SAMPLES`) を指定すると、手持ちのデータが `/samples` に読み取り専用でマウントされ、`SAMPLES_DIR=/samples` が渡される。このときは Phase 3 Step 3d で、学習済みモデルを手持ちのデータに当てて定性的に確かめる。試用の目的は「論文の数値の再現」ではなく「手持ちのデータでどれくらいの結果になるかを目で見ること」なので、`REPRODUCE_LEVEL=inference` のままベンチマークのデータは取らない。
 
+## 言語モデルを使う手法 (`$METHOD_ANTHROPIC_API_KEY`)
+
+手法の中で LLM や VLM (画像も読める言語モデル) を呼ぶとき、`$METHOD_ANTHROPIC_API_KEY` が渡されていれば Claude API で試す。エージェントが AI と画像処理のモデルを組み合わせる手法、VLM に注釈を付けさせる手法、Qwen などを vLLM で立てて呼ぶ手法が当たる。
+
+- **差し替えてよいもの**: 言語モデルが手法の部品として呼ばれていて、モデル名や接続先を引数・設定・環境変数で変えられるもの (OpenAI 互換のクライアント、LiteLLM、provider の選択肢、vLLM のサーバ)。Claude を選択肢に持つ手法はそれを使う。OpenAI 互換のクライアントしか無ければ、接続先を `https://api.anthropic.com/v1/`、キーを `$METHOD_ANTHROPIC_API_KEY` にして Claude の OpenAI 互換の口を使う。モデルは `claude-sonnet-5-5` を既定にする。
+- **差し替えないもの**: 言語モデルの重みそのものを学習・微調整する手法、出力の確率 (logits) や内部の特徴を読む手法。論文の重みで動かす。
+- **論文どおりの run との関係**: 論文の言語モデルが有料の API (GPT、Gemini など) なら、Claude での run を paper-default attempt とし、`attempts.tsv` の `intent` に「LLM backend: <論文のモデル> → <Claude のモデル>」と書く。論文のモデルが open-weight で GPU に載るなら、論文どおりの run をした後に Claude での run を追加の attempt として行う。載らないなら Claude での run だけにする。手持ちのデータでの試用 (Step 3d) は Claude で行う。
+- **キーの扱い**: キーは実行する手法のコマンドにだけ渡す (`ANTHROPIC_API_KEY="$METHOD_ANTHROPIC_API_KEY" pixi run ...`)。シェル全体に `export ANTHROPIC_API_KEY` しない (エージェント自身の認証が API に切り替わる)。キーの値をログ、`reports/`、commit、`report.html` に書かない。
+- **呼び出しの量**: 1 回の run で数件から数十件に抑え、ベンチマークの全件は回さない。使ったモデル、呼び出しの件数、分かればトークン数を `report.json` の usage に書く。
+
+`$METHOD_ANTHROPIC_API_KEY` が無いときに API キーが要る手法は、Phase 1 の申請一覧に `kind=other` で「Claude API キーを `~/.config/paper-reproducer/anthropic-api-key` に置く」と書く。
+
 ## Phase 契約一覧 (compact reference)
 
 | Phase | 主役 SKILL | 出力 | Exit Gate |

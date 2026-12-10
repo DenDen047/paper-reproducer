@@ -419,6 +419,24 @@ def test_samples_are_mounted_read_only(launch_env, tmp_path, from_env) -> None:
     assert "SAMPLES_DIR=/samples" in launched
 
 
+@pytest.mark.parametrize("source", ["file", "env", "none"])
+def test_method_claude_key_is_passed_by_name_only(launch_env, source) -> None:
+    secret = "sk-ant-test-not-a-real-key"
+    if source == "file":
+        key_file = Path(launch_env["HOME"]) / ".config/paper-reproducer/anthropic-api-key"
+        key_file.parent.mkdir(parents=True)
+        key_file.write_text(secret + "\n")
+    elif source == "env":
+        launch_env["METHOD_ANTHROPIC_API_KEY"] = secret
+    result = run(BOOTSTRAP, launch_env, "https://example.test/one.git")
+    assert result.returncode == 0, result.stderr
+    launched = next(args for args in calls(launch_env, "docker") if args[0] == "run")
+    assert ("METHOD_ANTHROPIC_API_KEY" in launched) == (source != "none")
+    assert "ANTHROPIC_API_KEY" not in launched  # the agent keeps its own sign-in
+    assert not any(secret in arg for arg in launched)
+    assert secret not in result.stdout + result.stderr
+
+
 def test_missing_samples_directory_fails(launch_env, tmp_path) -> None:
     result = run(BOOTSTRAP, launch_env, "--samples", str(tmp_path / "nope"), "https://example.test/one.git")
     assert result.returncode != 0

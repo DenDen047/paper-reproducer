@@ -101,6 +101,10 @@ With no saved login, choose **Sign in with Device Code** in the container. See [
 
 Both CLIs run with their internal approval prompts disabled, using Docker as the execution boundary. Their mounted directories remain writable. The bundled Codex skills are discovered through `/etc/codex/skills`, as described in [Codex skill discovery](https://learn.chatgpt.com/docs/build-skills#where-to-save-skills).
 
+### Language models used by a method
+
+When a paper's method calls an LLM or VLM through an API, it can be tried with the Claude API. Put a key in `~/.config/paper-reproducer/anthropic-api-key` (mode 600) on the host, or set `METHOD_ANTHROPIC_API_KEY`; the container receives it as `METHOD_ANTHROPIC_API_KEY`. The agent uses it for methods whose model can be swapped, never for its own sign-in.
+
 ## Example Output
 
 Each run leaves an audit trail under the reproduced repository:

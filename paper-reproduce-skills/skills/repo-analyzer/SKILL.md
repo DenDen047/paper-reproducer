@@ -444,6 +444,7 @@ GPU を使う前に人が済ませるべき手続きを、`analysis.json.access_
 - Hugging Face の申請制 (gated) の repo。重み (`model_download`)、依存する別モデル (DINOv3、SAM 系、Llama 系など、コードが `from_pretrained` で取るもの)、データセットのすべて。README に書かれていなくても、コード・config に出てくる repo id を grep して拾う (`from_pretrained\(|hf_hub_download\(|snapshot_download\(|huggingface.co/`)。gated かどうかは `curl -s https://huggingface.co/api/models/<id>` の `gated` (`false` 以外なら申請制) で確かめる。データセットは `/api/datasets/<id>`
 - 登録フォーム・メールでの申請・ライセンスへの同意が要るサイト (大学のデータセット、商用ライセンスの重みなど)
 - Google Drive の共有で、取得回数の上限に当たりやすい大きなファイル (`kind=gdrive_quota`。確かめられないので一覧に出すだけ)
+- 言語モデルの API キー (OpenAI、Gemini など) は、`$METHOD_ANTHROPIC_API_KEY` があり Claude に差し替えられるなら書かない (reimplement の「言語モデルを使う手法」節)。差し替えられないものだけ `kind=other` で書く
 - 手動資産 (SMPL 系など) は Step 7.7 の `manual_assets[]` に書けば `check_access.sh` が一緒に扱うので、ここには重ねて書かない
 
 ### エントリ

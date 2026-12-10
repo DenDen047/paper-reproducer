@@ -416,6 +416,20 @@ case "$AGENT" in
     ;;
 esac
 
+# --- 手法が使う言語モデルの API キー ---
+# 論文の手法が LLM / VLM を API で呼ぶとき、Claude API で試すためのキー。エージェント自身の
+# 認証 (ANTHROPIC_API_KEY) とは別の名前で渡し、エージェントの課金を API に切り替えない。
+# ~/.config/paper-reproducer/anthropic-api-key (権限 600) か環境変数 METHOD_ANTHROPIC_API_KEY から読む。
+METHOD_KEY_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/paper-reproducer/anthropic-api-key"
+if [[ -z "${METHOD_ANTHROPIC_API_KEY:-}" && -r "$METHOD_KEY_FILE" ]]; then
+  METHOD_ANTHROPIC_API_KEY="$(tr -d '[:space:]' < "$METHOD_KEY_FILE")"
+fi
+if [[ -n "${METHOD_ANTHROPIC_API_KEY:-}" ]]; then
+  export METHOD_ANTHROPIC_API_KEY
+  AGENT_ENV+=(-e METHOD_ANTHROPIC_API_KEY)
+  log "Claude API key for methods found — propagating to container as METHOD_ANTHROPIC_API_KEY"
+fi
+
 # --- ポート公開 (レポート 8000 / WebUI 7860、コンテナ内固定) ---
 # ホスト側ポートは希望値から空きへ自動インクリメント (並行 bootstrap で docker run
 # を落とさないため)。バッチ生成時はまだ誰も bind していないので、生成済み割当も

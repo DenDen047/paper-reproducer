@@ -205,6 +205,8 @@ else:
 | `mv_to_nerf` | 再構成結果 (orbit rendering) | [] | 1 | `{"format", "note": "pre-rendered orbit"}` |
 | `video_output` | 生成動画 | [] | 1 | `{"format": "mp4"}` |
 
+**ファイル以外の入力 (`metadata.input_text`)**: 手法にファイル以外の入力も渡したなら、どの item にも `metadata.input_text` を入れる (MUST)。プロンプト、質問、キーポイントや対象の定義、クリックした点やボックスの座標、結果を左右する主な引数、言語モデルを差し替えたならそのモデル名を、人が読める文で `$REPORT_LANG` に従って書く。例: `"モデル: claude-sonnet-5-5。プロンプト: Label the cheetah only, not people. キーポイント (3): nose (鼻先), tail_base (尾の付け根), tail_tip (尾の先)"`。報告を見た人が「何を渡してこの出力になったか」を画像と並べて分かるようにするためなので、省略記号で縮めずに全部書く。入力がファイルだけなら入れない。
+
 認識系（mask / bbox / keypoint）は pre-visualized overlay RGB がある場合のみ採用。座標/raw mask のみなら `unknown` + note。`mv_to_nerf` は orbit 動画なしなら `unknown`。
 
 **手持ちのデータの item** (reimplement Phase 3 Step 3d): 論文既定の実行の item の後に、試した件ごとに 1 item を同じ category・type で加える。入力は `custom_outputs/<sample>/input/` (変換後) か `/samples` の元ファイルを、出力は `custom_outputs/<sample>/` の代表 1 つを `reports/samples/custom/<sample>/` にコピーする (サイズ制約と glb 化は他の item と同じ)。`label` は「手持ちのデータ: <名前>」(en: "Your data: <name>")、`metadata` に上の表の値に加えて `"source": "custom"`、`"sample_path"` (`$SAMPLES_DIR` からの相対)、`"note"` (見た目の所感 1〜2 文) を入れる。失敗した件は item にせず、`attempts.tsv` に残すだけにする。

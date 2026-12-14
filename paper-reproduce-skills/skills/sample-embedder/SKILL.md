@@ -14,8 +14,8 @@ Phase 3 の成功コマンドの入出力を `reports/samples/` に正規化コ�
 | category | 判定ヒント | 代表 | 出力 | item type |
 |---|---|---|---|---|
 | `rgb_to_rgb` | super-res / inpainting / style transfer / denoising / t2i / i2i | Real-ESRGAN, LaMa, ControlNet | PNG/JPG | `image_pair` |
-| `mono_to_depth` | monocular depth | Depth Anything v2, Marigold | PNG (colormap) | `image_pair` |
-| `stereo_to_depth` | stereo / disparity | RAFT-Stereo | PNG (colormap) | `image_triple` |
+| `mono_to_depth` | monocular depth | Depth Anything v2, Marigold | PNG (colormap)、カメラ内部パラメータが分かれば `.ply` の点群も | `image_pair` (+ `point_cloud`) |
+| `stereo_to_depth` | stereo / disparity | RAFT-Stereo | PNG (colormap)、カメラ内部パラメータが分かれば `.ply` の点群も | `image_triple` (+ `point_cloud`) |
 | `mv_to_gaussians` | 3DGS | Grendel-GS, Mip-Splatting | `.ply` / `.splat` / `.ksplat` | `gaussian_splat` |
 | `images_to_pointcloud` | point cloud / DUSt3R / VGGT / MVS / SfM | DUSt3R, VGGT, COLMAP | `.ply` (xyz[rgb]) | `point_cloud` |
 | `image_to_mask` | segmentation / SAM | SAM, Mask2Former | PNG (overlay) | `image_pair` |
@@ -211,6 +211,14 @@ else:
 "input_text": "モデル: `claude-sonnet-5-5`。プロンプト: `Label the cheetah only, not people.` キーポイント (3 点): `nose (The tip of the snout.), tail_base (Where the tail leaves the body.), tail_tip (The tip of the tail.)`"
 ```
 
+
+**深度から点群も作る (`mono_to_depth` / `stereo_to_depth`)**: 深度の item ごとに、深度を 3D に戻した点群の item を続けて 1 つ加える (MUST)。深度推定は 3D 再構成の一種で、カラーマップの画像だけでは形が正しいか見て取れないため。手持ちのデータの item にも同じく加える。
+
+- カメラ内部パラメータ K は、手法が出力したもの、入力に添えられたもの (データセットの K、手法に渡した K) の順に使う。どちらも無ければ点群は作らず、深度の item の `metadata.note` に「K が無いので点群は作らなかった」と書く。焦点距離を当て推量で決めない。
+- 視差 (stereo) は基線長と焦点距離で深度に直してから戻す。相対深度 (スケールやシフトが不定) なら、手法が示す変換で深度にしてから戻し、`metadata.note` に「相対深度なので奥行きの尺度は不定」と書く。
+- 戻し方: 画素 (u, v) と深度 z から `x = (u - cx) z / fx`、`y = (v - cy) z / fy`。無効な画素 (NaN、inf、z ≤ 0、手法が無効とするマスクや空) は捨て、入力画像の色を各点に付ける。座標は OpenCV 規約 (x 右、y 下、z 奥) のまま書き、`metadata.coord_convention` は `opencv` にする。
+- 点数は 200,000 点まで (超えたら一様に間引く)。バイナリの `.ply` (`x y z` と `red green blue`) を `reports/samples/output/<名前>_points.ply` (手持ちのデータは `reports/samples/custom/<sample>/`) に置く。
+- item は `type=point_cloud`、`label` は深度の item の label に「(点群)」(en: " (point cloud)") を付けたもの、`input_paths` は深度の item と同じ入力画像。`metadata` は `{"format": "ply", "point_count", "has_color": true, "coord_convention": "opencv", "derived_from": "depth", "intrinsics_source": "method_output|provided"}`、手持ちのデータなら `source` / `sample_path` も深度の item と同じ値を入れる。
 
 認識系（mask / bbox / keypoint）は pre-visualized overlay RGB がある場合のみ採用。座標/raw mask のみなら `unknown` + note。`mv_to_nerf` は orbit 動画なしなら `unknown`。
 

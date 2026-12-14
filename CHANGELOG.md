@@ -10,6 +10,7 @@
 - `--headless`: reimplement を `claude -p` (Codex は `codex exec`) で裏のコンテナに走らせ、すぐ戻る (`scripts/headless_run.sh`)。状態は `$WORKSPACE_DIR/.runs/<repo>/status.json` に書き、`--status` で一覧する。レポートができる前にターンが終わったら同じセッションを再開し (`PAPER_REPRODUCER_MAX_RESUMES`、既定 5)、利用上限は `rate_limit_event` の解除時刻まで待って再開する。ログイン切れは開始前と実行中に検出し、`needs_login` で止まる。バッチでも使え、その場合は tmux に attach しない。
 - `--check-access` / `--wait-access`: repo-analyzer が人の申請・登録が要る重みとデータを `analysis.json.access_requirements[]` (Step 7.8、schema 追加) に書き、Phase 1 の最後に `scripts/check_access.sh` が確かめて `reports/access.{json,md}` にする。Hugging Face の申請制 repo は手元のトークンで実際に取れるかまで見る。`--check-access` は解析だけで止まって一覧を出し、`--wait-access` は申請が通るまで GPU を使わずに待ってから続きを走らせる。未承認の項目は `next_actions` にも入る。
 - `--samples <dir>` (`PAPER_REPRODUCER_SAMPLES`): 手持ちのデータを `/samples` に読み取り専用でマウントし、reimplement Phase 3 Step 3d が論文既定の実行の後に、入力の種類が合うものへ学習済みモデルを当てる (`_always.txt` の件は必ず含める)。結果は `metadata.source="custom"` のサンプルとしてレポートに載り、生の出力は `custom_outputs/` (gitignore) に残る。黙った失敗 (出力なし、CPU で動いた、別方式への切り替え) は失敗として記録する。
+- sample-embedder: 深度推定 (`mono_to_depth` / `stereo_to_depth`) で、カメラ内部パラメータが分かる深度の item ごとに、深度を 3D に戻した点群の item (`type=point_cloud`、`.ply`) を加える。カラーマップの画像だけでは形の良し悪しが見えないため。
 - `--exec <repo> -- <cmd...>`: 再現済み repo で、同じイメージ・マウント (HF キャッシュ、pixi キャッシュ、手動資産、`/samples`、GPU) のままコマンドを流す。
 
 ### Changed

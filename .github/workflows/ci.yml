@@ -107,8 +107,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Run stdlib unittest suite
+      - name: Run unittest suite
         run: |
+          python3 -m pip install --quiet numpy
           cd paper-reproduce-skills
           python3 -m unittest discover -s tests -v
 

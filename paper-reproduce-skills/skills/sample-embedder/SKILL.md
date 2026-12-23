@@ -21,7 +21,7 @@ Phase 3 の成功コマンドの入出力を `reports/samples/` に正規化コ�
 | `image_to_mask` | segmentation / SAM | SAM, Mask2Former | PNG (overlay) | `image_pair` |
 | `image_to_bbox` | detection / YOLO / DETR | YOLOv8, Grounding DINO | PNG (boxes) | `image_pair` |
 | `image_to_keypoint` | pose / keypoint | OpenPose, ViTPose | PNG (skeleton) | `image_pair` |
-| `frames_to_flow` | optical flow | RAFT, GMFlow | PNG (color-wheel) | `image_triple` |
+| `frames_to_flow` | optical flow / scene flow / point tracking | RAFT, GMFlow, FoundationFlow | 動画の入力なら `.mp4` (Step 4.2)、2 枚組しか無ければ PNG (color-wheel)。奥行きと K が分かれば `.ply` の列も (Step 4.3) | `video` か `image_triple` (+ `point_cloud`) |
 | `image_to_mesh` | image-to-3D / textured mesh | InstantMesh, TripoSR | `.glb` / `.gltf` / `.obj` | `mesh` |
 | `mv_to_nerf` | NeRF / SDF | Instant-NGP, NeuS | `.mp4` (orbit) | `video` |
 | `video_output` | video gen / T2V / I2V / video depth | SVD, CogVideoX | `.mp4` / `.webm` | `video` |
@@ -217,12 +217,50 @@ else:
 - カメラ内部パラメータ K は、手法が出力したもの、入力に添えられたもの (データセットの K、手法に渡した K) の順に使う。どちらも無ければ点群は作らず、深度の item の `metadata.note` に「K が無いので点群は作らなかった」と書く。焦点距離を当て推量で決めない。
 - 視差 (stereo) は基線長と焦点距離で深度に直してから戻す。相対深度 (スケールやシフトが不定) なら、手法が示す変換で深度にしてから戻し、`metadata.note` に「相対深度なので奥行きの尺度は不定」と書く。
 - 戻し方: 画素 (u, v) と深度 z から `x = (u - cx) z / fx`、`y = (v - cy) z / fy`。無効な画素 (NaN、inf、z ≤ 0、手法が無効とするマスクや空) は捨て、入力画像の色を各点に付ける。座標は OpenCV 規約 (x 右、y 下、z 奥) のまま書き、`metadata.coord_convention` は `opencv` にする。
-- 点数は 200,000 点まで (超えたら一様に間引く)。バイナリの `.ply` (`x y z` と `red green blue`) を `reports/samples/output/<名前>_points.ply` (手持ちのデータは `reports/samples/custom/<sample>/`) に置く。
+- 点数は 200,000 点まで (超えたら一様に間引く)。バイナリの `.ply` (`x y z` と `red green blue`) を `reports/samples/output/<名前>_points.ply` (手持ちのデータは `reports/samples/custom/<sample>/`) に置く。書き出しは `scripts/points_sequence.py` を使うと早い (1 枚なら `--max-points 200000`)。
+- 動画の深度なら、1 枚を選ばずに Step 4.3 の列にする。
 - item は `type=point_cloud`、`label` は深度の item の label に「(点群)」(en: " (point cloud)") を付けたもの、`input_paths` は深度の item と同じ入力画像。`metadata` は `{"format": "ply", "point_count", "has_color": true, "coord_convention": "opencv", "derived_from": "depth", "intrinsics_source": "method_output|provided"}`、手持ちのデータなら `source` / `sample_path` も深度の item と同じ値を入れる。
 
 認識系（mask / bbox / keypoint）は pre-visualized overlay RGB がある場合のみ採用。座標/raw mask のみなら `unknown` + note。`mv_to_nerf` は orbit 動画なしなら `unknown`。
 
-**手持ちのデータの item** (reimplement Phase 3 Step 3d): 論文既定の実行の item の後に、試した件ごとに 1 item を同じ category・type で加える。入力は `custom_outputs/<sample>/input/` (変換後) か `/samples` の元ファイルを、出力は `custom_outputs/<sample>/` の代表 1 つを `reports/samples/custom/<sample>/` にコピーする (サイズ制約と glb 化は他の item と同じ)。`label` は「手持ちのデータ: <名前>」(en: "Your data: <name>")、`metadata` に上の表の値に加えて `"source": "custom"`、`"sample_path"` (`$SAMPLES_DIR` からの相対)、`"note"` (見た目の所感 1〜2 文) を入れる。失敗した件は item にせず、`attempts.tsv` に残すだけにする。
+## Step 4.2: 時間方向の結果は動画で見せる
+
+動画や連続したフレームを入力にできる手法で、**時間とともに変わる結果** (optical flow、scene flow、追跡、動画の深度・マスク・姿勢、人体や物体の動きなど) を出すものは、静止画 1 枚ではなく `type=video` の item にする (MUST)。2 枚組の色分けの静止画だけでは、動きが合っているか見て取れないため。`category` は元のまま (`frames_to_flow` など) にする。
+
+- 2 枚の組を取る手法は、クリップの隣り合うフレームに順に当てる。手持ちの動画は、動きのある 2〜4 秒を選び、24〜48 フレームにする (元の fps が高ければ等間隔に間引き、間引いたあとの隣どうしを組にする)。組の間を飛ばさない。
+- mp4 は、入力の動画と結果を **横に並べて同じ時刻で再生**するものにする (例: 入力 | optical flow | 奥行きの変化)。各コマの上に短い見出しを焼き込む。色の範囲はクリップ全体で 1 つに決め、フレームごとに正規化しない (ちらついて、動きの大小を比べられなくなる)。
+- 再生の速さは実時間に合わせる (fps = 元の fps / 間引きの幅)。3 秒に満たなければ、繰り返しか半分の速さで 3 秒以上にし、遅くしたことを `metadata.note` に書く。PNG の連番からは `scripts/render_gaussian_video.py --frames-dir ... --output-mp4 ... --fps ...` で作れる。
+- 入力を動画の中に並べたら `metadata.includes_input: true` を付け、`input_paths` には入力の代表の 1 フレームを入れる。
+- 同梱のデモが 2 枚組しか無いときだけ `image_triple` のままにする。
+
+## Step 4.3: 3D で表せる結果は 3D でも見せる
+
+結果が 3 次元の量か、手元の値から 3 次元に戻せるなら、2D の画像や動画に加えて、回して見られる 3D の item を続けて 1 つ加える (MUST)。論文のデモが 2D の図しか出さなくても同じ。手持ちのデータの item にも加える。
+
+| 結果 | 3D の出し方 |
+|---|---|
+| 深度・視差 (1 枚) | 上の「深度から点群も作る」 |
+| 動画の深度 | フレームごとの色付き点群の列 |
+| scene flow (3D の動き) | 動きを添えた点群の列。奥行きの変化だけを出す手法なら、optical flow と奥行きから 3D の動きを計算する |
+| optical flow・2D の追跡 | 奥行きと K が入力か出力にあるときだけ、同じく点群の列。無ければ 2D の動画だけ |
+| 人体・手・動物・物体のメッシュ | `.glb`。動画の入力ならメッシュの列 |
+| 3D のキーポイント | 骨を細い棒、関節を小さな球にした `.glb`。動画ならその列 |
+| カメラの軌跡、4D の再構成 | 点群やメッシュの列。カメラは小さな四角錐で足す |
+
+**列 (sequence) の書き方**: `type` は `point_cloud` か `mesh`、`output_paths` に 1 フレーム 1 ファイルを時間順に並べ、`metadata.sequence` に `{"fps": <再生の速さ>, "frames": <枚数>}` を入れる。全フレームで座標系と尺度をそろえる (フレームごとに中心や大きさを合わせ直さない)。48 フレームまで、点群は 1 フレーム 20,000 点まで、`.glb` は 1 フレーム 1 MB まで。メッシュは全フレームで面の並びを同じにする (間引くなら最初のフレームで決めた間引きを使い回す)。
+
+点群の列は `scripts/points_sequence.py` で作る。奥行き・色・K と、あれば画素ごとの 3D の動きを `.npz` で渡すと、動きを `motion_x/y/z` として添えた `.ply` の列と、item に入れる `metadata` を出す:
+
+```bash
+pixi run python /paper-reproduce-skills/scripts/points_sequence.py --npz custom_outputs/<sample>/sequence.npz \
+  --out-dir reports/samples/custom/<sample> --name <sample>_points --fps 12
+```
+
+- 動きは「フレーム t の点が t+1 までに動く量」で、奥行きと同じ単位、フレーム t のカメラ座標系。最後のフレームには次が無いので、点群の列は組の数 (フレーム数 − 1) で終える。
+- 奥行きを別のモデルで推定して入力にするときは、クリップをまとめて 1 回で推定する (Depth Anything 3 なら全フレームを 1 度に渡す)。2 枚ずつ推定すると、尺度が組ごとに変わって 3D が伸び縮みする。K もクリップで 1 つにそろえる。
+- 物の輪郭で手前と奥の間に伸びる点 (奥行きの飛び) は `valid` で落とす。隣の画素との奥行きの差が 5% を超える画素を目安にする。
+
+**手持ちのデータの item** (reimplement Phase 3 Step 3d): 論文既定の実行の item の後に、試した件ごとに 1 item を同じ category・type で加える。入力は `custom_outputs/<sample>/input/` (変換後) か `/samples` の元ファイルを、出力は `custom_outputs/<sample>/` の代表 1 つを `reports/samples/custom/<sample>/` にコピーする (サイズ制約と glb 化は他の item と同じ)。`label` は「手持ちのデータ: <名前>」(en: "Your data: <name>")、`metadata` に上の表の値に加えて `"source": "custom"`、`"sample_path"` (`$SAMPLES_DIR` からの相対)、`"note"` (見た目の所感 1〜2 文) を入れる。`_request.md` の注文で試した件には `"requested": true` も付ける。1 件が 2D と 3D など複数の item になってよい。失敗した件は item にせず、`attempts.tsv` に残すだけにする。
 
 ## Step 4.5.5: 3D Gaussian の主出力を動画化 (`mv_to_gaussians` のみ)
 

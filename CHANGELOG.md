@@ -12,6 +12,8 @@
 - `check_access.sh`: 申請が通っていない Hugging Face の repo でも、重みがマウントした HF キャッシュにあれば `present` とし、`local_path` に場所を書く。手元にあるモデルのために申請やトークンを待たずに済む。
 - `--samples <dir>` (`PAPER_REPRODUCER_SAMPLES`): 手持ちのデータを `/samples` に読み取り専用でマウントし、reimplement Phase 3 Step 3d が論文既定の実行の後に、入力の種類が合うものへ学習済みモデルを当てる (`_always.txt` の件は必ず含める)。結果は `metadata.source="custom"` のサンプルとしてレポートに載り、生の出力は `custom_outputs/` (gitignore) に残る。黙った失敗 (出力なし、CPU で動いた、別方式への切り替え) は失敗として記録する。
 - sample-embedder: 深度推定 (`mono_to_depth` / `stereo_to_depth`) で、カメラ内部パラメータが分かる深度の item ごとに、深度を 3D に戻した点群の item (`type=point_cloud`、`.ply`) を加える。カラーマップの画像だけでは形の良し悪しが見えないため。
+- sample-embedder: 時間とともに変わる結果 (optical flow、scene flow、追跡など) は、入力と並べた動画にする (Step 4.2)。3D で表せる結果には 3D の item を加え、動画なら 1 フレーム 1 ファイルの列 (`metadata.sequence`) にする (Step 4.3)。点群の列は `scripts/points_sequence.py` が、画素ごとの 3D の動きを添えて書き出す。
+- `--samples` のフォルダに `_request.md` があれば、依頼した本人からの注文 (使う入力、比較、測り方) として Step 3d が従う。
 - `--exec <repo> -- <cmd...>`: 再現済み repo で、同じイメージ・マウント (HF キャッシュ、pixi キャッシュ、手動資産、`/samples`、GPU) のままコマンドを流す。
 
 ### Changed

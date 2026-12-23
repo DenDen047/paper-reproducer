@@ -240,6 +240,28 @@
           }
         },
         {
+          "description": "metadata.sequence は、output_paths を時間順に並べた 3D の列。fps 必須。",
+          "if": {
+            "properties": { "metadata": { "type": "object", "required": ["sequence"] } },
+            "required": ["metadata"]
+          },
+          "then": {
+            "properties": {
+              "type": { "enum": ["point_cloud", "mesh"] },
+              "output_paths": { "maxItems": 48 },
+              "metadata": {
+                "properties": {
+                  "sequence": {
+                    "type": "object",
+                    "required": ["fps"],
+                    "properties": { "fps": { "type": "number", "exclusiveMinimum": 0 } }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
           "description": "image_pair は input/output が 1 件ずつ。",
           "if": {
             "properties": { "type": { "const": "image_pair" } },

@@ -310,8 +310,8 @@ attempt loop 開始前に必ず実施し、**物理的成果物として `report
 Step 3b の paper-default attempt (と必要なら Step 3c) が success になった後に行う。`$SAMPLES_DIR` が空か未設定なら skip し、`attempts.tsv` には何も書かない。
 
 1. **入口を決める**。`benchmark_only` なら Step 3c の `tools/infer_one.py`。`single_input` で、デモや推論スクリプトが任意の入力パスを受け取れるならそれを使う。決め打ちの例のパスしか読まない、またはデータセット形式のフォルダを要求するなら、Step 3c と同じ規則 (repo の関数を import し、paper-default の引数のまま、出力は機械が読める形と可視化) で `tools/infer_one.py` を作って commit する。
-2. **入力を選ぶ**。`ls -R $SAMPLES_DIR` (大きければ 2 階層まで) と、あれば `$SAMPLES_DIR/README*` を読み、手法の入力の種類 (1 枚の画像、動画、多視点画像、ステレオ対、点群、人物の動画など) に合うものを選ぶ。合うものから最大 `${SAMPLES_MAX:-5}` 件を、種類の違うもの (被写体・場面) が混ざるように選ぶ。`$SAMPLES_DIR/_always.txt` に書かれたパス (1 行 1 件、`$SAMPLES_DIR` からの相対) は、入力の種類が合えば件数に関係なく必ず含める。合うものが 1 件も無ければ、その旨を `attempts.tsv` (`result=failed`、`intent` に「custom samples: no matching input」) と `next_actions` に書いて終わる。
-3. **形を合わせる**。手法が要求する形への変換 (フレームを抜き出す、1 枚の画像を短い静止動画にする、解像度の上限に合わせて縮める、カメラのパラメータの書式を変えるなど) は、元のデータを書き換えずに `custom_outputs/<sample>/input/` に作る。どの変換をしたかを記録する。論文既定の引数は変えない (P0-E。OOM のときだけ OOM ladder に従う)。
+2. **入力を選ぶ**。`ls -R $SAMPLES_DIR` (大きければ 2 階層まで) と、あれば `$SAMPLES_DIR/README*` を読み、手法の入力の種類 (1 枚の画像、動画、多視点画像、ステレオ対、点群、人物の動画など) に合うものを選ぶ。合うものから最大 `${SAMPLES_MAX:-5}` 件を、種類の違うもの (被写体・場面) が混ざるように選ぶ。`$SAMPLES_DIR/_always.txt` に書かれたパス (1 行 1 件、`$SAMPLES_DIR` からの相対) は、入力の種類が合えば件数に関係なく必ず含める。`$SAMPLES_DIR/_request.md` があれば、依頼した本人からの注文なので必ず従う: 指定された入力は件数に関係なく含め、頼まれた比較や測り方も行い、使わないと書かれたデータには触れない。注文の件は上の件数に数えない。合うものが 1 件も無ければ、その旨を `attempts.tsv` (`result=failed`、`intent` に「custom samples: no matching input」) と `next_actions` に書いて終わる。
+3. **形を合わせる**。手法が要求する形への変換 (フレームを抜き出す、1 枚の画像を短い静止動画にする、解像度の上限に合わせて縮める、カメラのパラメータの書式を変えるなど) は、元のデータを書き換えずに `custom_outputs/<sample>/input/` に作る。どの変換をしたかを記録する。論文既定の引数は変えない (P0-E。OOM のときだけ OOM ladder に従う)。動画の入力で時間とともに変わる結果を出す手法は、2 枚や 1 枚だけを抜き出さず、2〜4 秒のクリップを通して当てる (sample-embedder Step 4.2)。3D で表せる結果は、3D の列を作るための値 (奥行き、K、3D の動き、メッシュの頂点) も一緒に保存しておく (Step 4.3)。
 4. **走らせる**。1 件ごとに 1 attempt とし、`attempts.tsv.intent` に「custom sample: <相対パス>」と書く。出力は `custom_outputs/<sample>/` に置く (`custom_outputs/` は `.gitignore` 済み。生の出力は大きいので git に入れない)。1 件が失敗しても残りは続ける。
 5. **黙った失敗を見逃さない**。終了コード 0 でも、期待した出力ファイルがあり空でないこと、モデルが GPU で動いたこと (Step 2.5 と同じ確かめ方)、重みが取れずに別の方式へ切り替わった旨のログ (fallback / falling back / using CPU など) が無いことを確かめる。満たさなければその attempt は `failed` とし、理由を `error_summary` に書く。
 6. **レポートに載せる**。sample-embedder (Phase 4 Step 1.6) で、各件の入力と代表的な出力を `reports/samples/` に入れ、`samples.items[]` に `metadata.source: "custom"` と `metadata.sample_path` (`$SAMPLES_DIR` からの相対) を付けて加える。`label` は「手持ちのデータ: <名前>」(en: "Your data: <name>")。入口のコマンド (`./bootstrap.sh --exec <repo> -- <cmd>` で手元から流せる形) を usage-documenter で `usage.quickstart` か `usage.advanced` に載せる。結果の見た目の所感 (うまくいった点、崩れた点) を `next_actions` ではなく各 item の `metadata.note` に 1〜2 文で書く。
@@ -429,6 +429,7 @@ pixi run python /paper-reproduce-skills/scripts/snapshot_env.py reports/environm
 **samples の exit contract** (= P0-D の Phase 4 Step 2 schema gate で enforce):
 - `type=mesh` の output は `.glb` / `.gltf` / `.obj` のみ (`.ply` mesh は **必ず glb 化** または `point_cloud` 降格、sample-embedder Step 2.5)
 - `type=gaussian_splat` / `point_cloud` の output は `.ply` / `.splat` / `.ksplat`
+- 時間とともに変わる結果は `type=video` (sample-embedder Step 4.2)、3D で表せる結果には 3D の item を加える (Step 4.3)。時間順の 3D は `output_paths` に 1 フレーム 1 ファイルを並べ、`metadata.sequence` を付ける
 - `type=video` で 3DGS 由来 (`metadata.rendered_from` 設定済) なら `metadata.ply_compatibility` 必須 (sample-embedder Step 4.5.5)
 
 `samples.category == "mv_to_gaussians"` の場合、必ず動画を主出力にする (sample-embedder Step 4.5.5、`scripts/render_gaussian_video.py`)。

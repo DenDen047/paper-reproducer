@@ -164,6 +164,8 @@ null 時: `<p class="usage-empty">{dict.empty_developer}</p>`
 
 3D type (`gaussian_splat` / `point_cloud` / `mesh`) では **`data-coord-convention="{metadata.coord_convention or 'unknown'}"`** 属性を必ず付ける。viewer 側がこの値を見て X 軸 180° 回転を適用する。値は `opencv` / `opengl` / `z_up` / `unknown` のいずれか。
 
+`metadata.sequence` がある 3D の item は `output_paths` が時間順の列なので、viewer には先頭 (`output_paths[0]`) を出し、`<p class="usage-note">` に枚数と fps を添える (この HTML では再生しない。再生は try-to-use のビューアが行う)。
+
 ### 入力サムネイル共通ブロック (3D / video 共通)
 
 `type ∈ {gaussian_splat, point_cloud, mesh, video}` のとき、`input_paths` が非空ならば **`<h4>` 直後 / 3D viewer または `<video>` の直前** に下記グリッドを挿入する。`input_paths` が空配列のときは丸ごと省略 (= 従来挙動)。

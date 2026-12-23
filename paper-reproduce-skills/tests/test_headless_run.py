@@ -320,6 +320,20 @@ class TestCheckAccess(HeadlessTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(access["blocking"], [])
 
+    def test_weights_in_the_hf_cache_unblock_a_gated_repo(self):
+        item = {"name": "gated", "kind": "hf_gated", "hf_repo": "o/gated", "needed_for": "inference"}
+        snapshot = self.tmp / "hf" / "hub" / "models--o--gated" / "snapshots" / "abc"
+        snapshot.mkdir(parents=True)
+        (snapshot / "config.json").write_text("{}")
+        result, access = self.check({"access_requirements": [item]}, HF_HOME=str(self.tmp / "hf"))
+        self.assertEqual((result.returncode, access["blocking"]), (10, ["gated"]))  # a config alone is not the model
+        (snapshot / "sub").mkdir()
+        (snapshot / "sub" / "model.ckpt").write_text("x")
+        result, access = self.check({"access_requirements": [item]}, HF_HOME=str(self.tmp / "hf"))
+        self.assertEqual((result.returncode, access["blocking"]), (0, []), result.stderr)
+        self.assertEqual((access["items"][0]["status"], access["items"][0]["local_path"]), ("present", str(snapshot)))
+        self.assertIn(str(snapshot), (self.repo / "reports" / "access.md").read_text())
+
     def test_nothing_to_request(self):
         result, access = self.check({"repo_name": "x"})
         self.assertEqual(result.returncode, 0, result.stderr)

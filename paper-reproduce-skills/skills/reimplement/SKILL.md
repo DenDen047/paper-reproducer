@@ -157,7 +157,7 @@ GPU を使う前に、人が申請や登録をしないと取れない重み・�
 bash /paper-reproduce-skills/scripts/check_access.sh   # reports/access.json と reports/access.md を書く
 ```
 
-Hugging Face の申請制 repo は、手元のトークンで実際にファイルを取れるかまで確かめる (`granted` / `not_granted` / `not_found`)。手動資産は `/manual-assets` にあるか (`present` / `missing`)、確かめようのない登録フォームなどは `manual_check` になる。終了コード 10 (inference / custom に要るものが未承認) でも止まらずに Phase 2 へ進む (NEVER STOP。申請待ちは `--wait-access` の runner が受け持つ)。`not_granted` / `missing` / `manual_check` の項目は Phase 4 Step 1.7 で `next_actions` に入れる。`REIMPLEMENT_STOP_AFTER=phase1` ならここで止まる (「無人実行」節)。
+Hugging Face の申請制 repo は、手元のトークンで実際にファイルを取れるかまで確かめる (`granted` / `not_granted` / `not_found`)。申請が通っていなくても重みが HF キャッシュにあれば `present` になり、`local_path` にその場所が入る。このときはダウンロードせず、`local_path` のファイルをコードが読む場所へコピーかリンクで置く (`hf download --local-dir` は未承認だと失敗する)。手動資産は `/manual-assets` にあるか (`present` / `missing`)、確かめようのない登録フォームなどは `manual_check` になる。終了コード 10 (inference / custom に要るものが未承認) でも止まらずに Phase 2 へ進む (NEVER STOP。申請待ちは `--wait-access` の runner が受け持つ)。`not_granted` / `missing` / `manual_check` の項目は Phase 4 Step 1.7 で `next_actions` に入れる。`REIMPLEMENT_STOP_AFTER=phase1` ならここで止まる (「無人実行」節)。
 
 このゲートで防ぐもの:
 - `feasibility.blockers` の string ↔ object ドリフト

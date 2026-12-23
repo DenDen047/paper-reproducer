@@ -3,7 +3,8 @@
 #
 # analysis.json の access_requirements[] (repo-analyzer Step 7.8) と manual_assets[]
 # (Step 7.7) を読み、機械で確かめられるものは確かめる:
-#   - Hugging Face の申請制 repo: 手元のトークンで実際にファイルを取れるか
+#   - Hugging Face の申請制 repo: 手元のトークンで実際にファイルを取れるか。
+#     取れなくても、重みがマウントした HF キャッシュにあれば present とする
 #   - 手動資産 (SMPL 系など): /manual-assets に置いてあるか
 # 登録フォームやメールでの申請のように確かめようがないものは manual_check として
 # 一覧に残す。結果は reports/access.json (機械用) と reports/access.md (人用) に書く。
@@ -83,6 +84,18 @@ hf_status() {
   esac
 }
 
+# 重みが HF キャッシュにあれば、その snapshot のフォルダを返す (無ければ空)。
+# 設定ファイルだけが残ったキャッシュは数えない。-L なので切れたリンクも数えない。
+hf_cached() {
+  local snapshots="${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}/models--${1//\//--}/snapshots" dir
+  for dir in "$snapshots"/*/; do
+    if [[ -n "$(find -L "$dir" -type f \( -name '*.safetensors' -o -name '*.bin' -o -name '*.pt' -o -name '*.pth' \
+                -o -name '*.ckpt' \) -print 2>/dev/null | head -n 1)" ]]; then
+      printf '%s' "${dir%/}"; return
+    fi
+  done
+}
+
 # 結果を 1 件ずつ JSON Lines で集める
 RESULTS="$(mktemp)"
 trap 'rm -f "$RESULTS"' EXIT
@@ -92,15 +105,20 @@ for ((i = 0; i < count; i++)); do
   item="$(jq -c ".access_requirements[$i]" "$ANALYSIS")"
   repo="$(jq -r '.hf_repo // empty' <<<"$item")"
   type="$(jq -r '.hf_repo_type // "model"' <<<"$item")"
+  local_path=""
   if [[ -n "$repo" ]]; then
     status="$(hf_status "$repo" "$type")"
     check="hf_api"
+    if [[ "$status" == "not_granted" && "$type" == "model" ]]; then
+      local_path="$(hf_cached "$repo")"
+      [[ -z "$local_path" ]] || { status="present"; check="hf_cache"; }
+    fi
   else
     status="manual_check"
     check="none"
   fi
-  jq -c --arg status "$status" --arg check "$check" \
-    '. + {status: $status, check: $check}' <<<"$item" >> "$RESULTS"
+  jq -c --arg status "$status" --arg check "$check" --arg path "$local_path" \
+    '. + {status: $status, check: $check} + (if $path == "" then {} else {local_path: $path} end)' <<<"$item" >> "$RESULTS"
 done
 
 # 手動資産 (manual_assets[]) はレジストリに置いてあるかを見る
@@ -165,6 +183,7 @@ jq -r --arg lang "$LANG_CODE" '
        "- [\(status_text)] \(.name) (\(.needed_for))"
        + (if .url then "\n  - \(.url)" else "" end)
        + (if .hf_repo then "\n  - hf: \(.hf_repo)" else "" end)
+       + (if .local_path then "\n  - local: \(.local_path)" else "" end)
        + (if .how_to and (.status != "granted" and .status != "present") then "\n  - \(.how_to)" else "" end))
    end)
 ' "$OUT_DIR/access.json" > "$OUT_DIR/access.md"
